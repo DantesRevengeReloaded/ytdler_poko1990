@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Poko1990</title>
   <link rel="icon" href="/static/pokoapp.ico" />
-  <link rel="stylesheet" href="/static/styles.css?v=30" />
+  <link rel="stylesheet" href="/static/styles.css?v=36" />
 </head>
 <body>
   <div class="ambient-layer" aria-hidden="true"></div>
@@ -39,6 +39,11 @@
                 <img src="/static/assets/icons/spotify.svg" alt="Spotify" />
             </a>
             <span class="hero-action-sep" aria-hidden="true"></span>
+            <button id="notify-bell-btn" class="icon-btn hero-action-pill notify-bell-btn" type="button" aria-pressed="true" aria-label="Download completion alerts enabled" title="Download completion alerts: On">
+              <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+              <span id="notify-bell-dot" class="notify-bell-dot" hidden aria-hidden="true"></span>
+            </button>
+            <span class="hero-action-sep" aria-hidden="true"></span>
             <button id="settings-trigger" class="icon-btn hero-action-pill" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="settings-panel" aria-label="Settings">
               <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-settings"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
             </button>
@@ -47,8 +52,64 @@
       </div>
     </header>
 
-    <section class="activity-strip">
-      <section class="card-glass live-status" id="live-status">
+    <section class="primary-grid">
+      <section class="card-glass action-card tone-green" id="unified-card">
+        <div class="card-head">
+          <div>
+            <p class="eyebrow" id="unified-eyebrow">Select service</p>
+            <select id="service-type" class="header-select">
+              <option value="single" selected>Single Download</option>
+              <option value="playlist">Playlist Download</option>
+              <option value="spotify">Spotify Retriever</option>
+            </select>
+          </div>
+          <span class="badge" id="unified-badge">One-off</span>
+        </div>
+
+        <label for="unified-url" id="unified-url-label">YouTube single URL</label>
+        <div class="url-input-wrap">
+          <input id="unified-url" type="url" placeholder="https://www.youtube.com/watch?v=..." autocomplete="off" />
+          <button id="unified-url-clear" class="url-clear-btn" type="button" aria-label="Clear URL" title="Clear URL" hidden>&times;</button>
+        </div>
+        
+        <div class="form-options-grid">
+          <div class="row">
+            <label for="unified-kind">Kind</label>
+            <select id="unified-kind">
+              <option value="audio" selected>Audio (mp3)</option>
+              <option value="video">Video</option>
+            </select>
+          </div>
+          
+          <div class="row" id="unified-res-row" hidden>
+            <label for="unified-resolution">Resolution</label>
+            <select id="unified-resolution">
+              <option value="highest">Highest</option>
+              <option value="720p">720p</option>
+              <option value="480p">480p</option>
+              <option value="360p">360p</option>
+            </select>
+          </div>
+          
+          <div class="row" id="unified-br-row">
+            <label for="unified-bitrate">Bitrate</label>
+            <select id="unified-bitrate">
+              <option value="192" selected>192 kbps</option>
+              <option value="256">256 kbps</option>
+              <option value="320">320 kbps</option>
+            </select>
+          </div>
+        </div>
+        
+        <div class="helper" id="unified-helper">Saves into the singles output folder.</div>
+        
+        <div class="action-footer">
+          <button id="unified-submit" class="btn-primary">Download</button>
+          <div id="unified-status" class="status"></div>
+        </div>
+      </section>
+
+      <section class="card-glass live-status" id="live-status" hidden>
         <div class="card-head">
           <div><p class="eyebrow">Live activity</p><h3>Active job monitor</h3></div>
           <span id="status-pill" class="pill status-pill">
@@ -68,73 +129,16 @@
           <div id="live-progress-text" class="progress-text">No work in progress</div>
         </div>
       </section>
-    </section>
 
-    <section class="primary-grid">
-      <section class="card-glass action-card tone-green" id="unified-card">
-        <div class="card-head">
-          <div>
-            <p class="eyebrow" id="unified-eyebrow">Select service</p>
-            <select id="service-type" class="header-select">
-              <option value="single" selected>Single Download</option>
-              <option value="playlist">Playlist Download</option>
-              <option value="spotify">Spotify Retriever</option>
-            </select>
-          </div>
-          <span class="badge" id="unified-badge">One-off</span>
-        </div>
-
-        <label for="unified-url" id="unified-url-label">YouTube single URL</label>
-        <input id="unified-url" type="url" placeholder="https://www.youtube.com/watch?v=..." />
-        
-        <div class="row">
-          <label for="unified-kind">Kind</label>
-          <select id="unified-kind">
-            <option value="audio" selected>Audio (mp3)</option>
-            <option value="video">Video</option>
-          </select>
-        </div>
-        
-        <div class="row" id="unified-res-row" hidden>
-          <label for="unified-resolution">Resolution</label>
-          <select id="unified-resolution">
-            <option value="highest">Highest</option>
-            <option value="720p">720p</option>
-            <option value="480p">480p</option>
-            <option value="360p">360p</option>
-          </select>
-        </div>
-        
-        <div class="row" id="unified-br-row">
-          <label for="unified-bitrate">Bitrate</label>
-          <select id="unified-bitrate">
-            <option value="192" selected>192 kbps</option>
-            <option value="256">256 kbps</option>
-            <option value="320">320 kbps</option>
-          </select>
-        </div>
-        
-        <div class="helper" id="unified-helper">Saves into the singles output folder.</div>
-        
-        <div class="action-footer">
-          <button id="unified-submit" class="btn-primary">Download</button>
-          <div id="unified-status" class="status"></div>
-        </div>
-      </section>
-      <section class="card-glass result-card" id="result">
+      <section class="card-glass result-card" id="result" hidden>
         <div class="card-head">
           <div><p class="eyebrow">Result</p><h3>Download summary</h3></div>
-          <span id="result-kind" class="badge ghost">Waiting</span>
-        </div>
-        <div id="result-body" class="result-body">
-          <div class="empty-state">
-            <div class="empty-icon">
-              <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-            </div>
-            <h4>Ready to download</h4>
-            <p class="muted">Enter a URL and start a download. The summary will appear here.</p>
+          <div class="result-head-actions">
+            <span id="result-kind" class="badge ghost">Waiting</span>
+            <button id="result-close" class="btn-ghost result-close" type="button" aria-label="Dismiss summary" title="Dismiss">&times;</button>
           </div>
         </div>
+        <div id="result-body" class="result-body"></div>
       </section>
     </section>
 
@@ -144,18 +148,18 @@
           <div><p class="eyebrow">Workspace</p><h3>Library</h3></div>
         </div>
         <div class="library-controls">
-          <div style="display:flex; gap: 8px;">
-            <div style="flex: 1;">
+          <div class="library-control-grid">
+            <div>
               <label for="library-playlist-select">Source Category</label>
               <select id="library-playlist-select" class="library-select"></select>
             </div>
-            <div style="flex: 1;">
+            <div>
               <label for="library-subfolder-select">Playlist / Folder</label>
               <select id="library-subfolder-select" class="library-select">
                 <option value="all">All</option>
               </select>
             </div>
-            <div style="flex: 0.6;">
+            <div>
               <label for="library-sort-select">Sort by</label>
               <select id="library-sort-select" class="library-select">
                 <option value="default">Default</option>
@@ -165,6 +169,10 @@
                 <option value="oldest">Oldest</option>
               </select>
             </div>
+            <div>
+              <label for="library-search">Filter</label>
+              <input id="library-search" class="library-select" type="search" placeholder="Search tracks..." autocomplete="off" />
+            </div>
           </div>
         </div>
         <div id="library-summary" class="library-summary">No playlist selected.</div>
@@ -173,41 +181,19 @@
           <button id="library-load-more" class="btn-ghost" hidden>Load more</button>
         </div>
       </section>
-
-      <section class="card-glass workspace-card" id="history-card" style="display: none;">
-        <div class="card-head">
-          <div><p class="eyebrow">Workspace</p><h3>History</h3></div>
-        </div>
-        <div class="history-controls">
-          <div class="history-control-grid">
-            <div>
-              <label for="history-source-select">Source</label>
-              <select id="history-source-select" class="library-select">
-                <option value="downloads">Downloads</option>
-                <option value="spotify">Spotify</option>
-              </select>
-            </div>
-            <div>
-              <label for="history-group-select">Selected group</label>
-              <select id="history-group-select" class="library-select"></select>
-            </div>
-          </div>
-        </div>
-        <div id="history-summary" class="library-summary">Loading history summary...</div>
-        <div id="history-body" class="history-body">Loading history...</div>
-        <div class="library-footer">
-          <button id="history-load-more" class="btn-ghost" hidden>Load more</button>
-        </div>
-      </section>
     </section>
 
     <section class="card-glass summary-hero" id="summary-card">
       <div class="card-head summary-head">
         <div><p class="eyebrow">Overview</p><h3>Workspace summary</h3></div>
+        <button id="refresh-stats" class="btn-ghost summary-refresh-btn" type="button" title="Refresh overview and storage stats" aria-label="Refresh overview">
+          <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
+          <span>Refresh</span>
+        </button>
       </div>
       <div class="summary-layout">
         <section class="summary-block summary-overview">
-          <p class="summary-copy">A final snapshot of storage and latest activity.</p>
+          <p class="summary-copy">Live snapshot of library storage and latest downloads.</p>
           <div class="summary-overview-grid">
             <div id="stats" class="stats-grid"></div>
             <div class="summary-divider" aria-hidden="true"></div>
@@ -219,11 +205,46 @@
         </section>
 
         <section class="summary-block summary-output">
-          <p class="summary-label">Output root</p>
+          <div class="summary-output-head">
+            <p class="summary-label">Output root</p>
+            <span class="summary-output-hint muted">Click path to open folder</span>
+          </div>
           <p id="output-root" class="path-line clickable-path">Resolving output folder...</p>
           <div id="output-folders" class="folder-list"></div>
         </section>
       </div>
+
+      <section class="summary-block summary-audit" id="history-card">
+        <button id="audit-log-toggle" class="audit-log-toggle" type="button" aria-expanded="false" aria-controls="audit-log-content">
+          <span class="summary-label">Audit log</span>
+          <span class="audit-log-toggle-meta">
+            <span id="audit-log-status" class="muted">Collapsed</span>
+            <svg class="audit-log-chevron" xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>
+          </span>
+        </button>
+        <div id="audit-log-content" class="audit-log-content" hidden>
+          <div class="history-controls">
+            <div class="history-control-grid">
+              <div>
+                <label for="history-source-select">Source</label>
+                <select id="history-source-select" class="library-select">
+                  <option value="downloads">Downloads</option>
+                  <option value="spotify">Spotify</option>
+                </select>
+              </div>
+              <div>
+                <label for="history-group-select">Selected group</label>
+                <select id="history-group-select" class="library-select"></select>
+              </div>
+            </div>
+          </div>
+          <div id="history-summary" class="library-summary">Loading history summary...</div>
+          <div id="history-body" class="history-body">Loading history...</div>
+          <div class="library-footer">
+            <button id="history-load-more" class="btn-ghost" hidden>Load more</button>
+          </div>
+        </div>
+      </section>
     </section>
   </main>
   <div id="settings-backdrop" class="settings-backdrop" hidden aria-hidden="true"></div>
@@ -252,8 +273,8 @@
           <option value="compact">Compact</option>
         </select>
       </label>
-      <label class="toggle" style="display: none;"><input type="checkbox" id="setting-autorefresh" checked />Auto refresh stats and history</label>
-      <label class="toggle" style="display: none;"><input type="checkbox" id="setting-animations" checked />Enable subtle animations</label>
+      <label class="toggle" style="display: none;"><input type="checkbox" id="setting-autorefresh" />Auto refresh stats and history</label>
+      <label class="toggle"><input type="checkbox" id="setting-animations" checked />Enable subtle animations</label>
     </div>
 
     <div class="settings-section">
@@ -280,6 +301,16 @@
         <span>Core Packages</span>
         <button id="btn-update-core" class="btn-golden" style="padding: 4px 12px; font-size: 0.9rem;">Update yt-dlp</button>
       </label>
+      <div class="settings-field">
+        <span>Spotify Access</span>
+        <div class="spotify-auth-row">
+          <span id="spotify-auth-status" class="spotify-auth-status">Checking...</span>
+          <div class="spotify-auth-actions">
+            <button id="btn-spotify-connect" class="btn-spotify" type="button" style="padding: 6px 12px; font-size: 0.85rem;">Connect OAuth</button>
+            <button id="btn-spotify-refresh-auth" class="btn-ghost" type="button" style="padding: 6px 10px; font-size: 0.82rem;">Check</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="settings-section" style="margin-top: 16px; padding-top: 16px; border-top: 1px solid rgba(159, 180, 212, 0.1);">
@@ -292,6 +323,28 @@
         <button id="btn-open-logs" class="btn-ghost" style="font-size: 0.8rem; padding: 4px 8px; border-radius: 4px;">Open Application Logs</button>
       </div>
     </div>
+  </div>
+
+  <div id="logs-backdrop" class="logs-backdrop" hidden aria-hidden="true"></div>
+  <div id="logs-modal" class="logs-modal card-glass" hidden role="dialog" aria-modal="true" aria-label="Application logs">
+    <div class="logs-modal-head">
+      <div>
+        <p class="eyebrow">System</p>
+        <h3>Application Logs</h3>
+        <p id="logs-meta" class="settings-popover-copy">Newest to oldest</p>
+      </div>
+      <div class="logs-modal-actions">
+        <select id="logs-level-filter" class="library-select logs-filter-select" aria-label="Filter log level">
+          <option value="ALL" selected>All levels</option>
+          <option value="ERROR">Errors only</option>
+          <option value="WARNING">Warnings &amp; Errors</option>
+          <option value="INFO">Info</option>
+        </select>
+        <button id="logs-refresh" class="btn-ghost" type="button">Refresh</button>
+        <button id="logs-close" class="btn-ghost" type="button" aria-label="Close logs">Close</button>
+      </div>
+    </div>
+    <div id="logs-body" class="logs-body">Loading logs...</div>
   </div>
 
   <div id="global-player" class="global-player">
@@ -328,6 +381,6 @@
     <audio id="audio-player" class="audio-player" preload="metadata"></audio>
   </div>
 
-  <script src="/static/main.js?v=20"></script>
+  <script src="/static/main.js?v=27"></script>
 </body>
 </html>

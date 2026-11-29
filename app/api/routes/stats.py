@@ -9,9 +9,15 @@ router = APIRouter(prefix="/api/v1", tags=["stats"])
 
 @router.get("/stats", response_model=StatsResponse)
 async def get_stats():
+    settings = get_settings()
+    storage = db_manager.get_storage_stats(settings.download_dir)
+    disk_size_mb = round(sum(float(item.get("size_mb") or 0) for item in storage), 2)
+    disk_items = sum(int(item.get("file_count") or 0) for item in storage)
+    db_size_mb = db_manager.get_total_size()
+    db_items = db_manager.get_total_songs()
     return StatsResponse(
-        total_size_mb=db_manager.get_total_size(),
-        total_items=db_manager.get_total_songs(),
+        total_size_mb=disk_size_mb if storage else db_size_mb,
+        total_items=disk_items if disk_items > 0 else db_items,
     )
 
 

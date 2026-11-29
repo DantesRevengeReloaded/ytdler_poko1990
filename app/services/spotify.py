@@ -234,14 +234,24 @@ def _get_tracks_from_embed(url: str) -> Tuple[List[Dict], str]:
         entity = data.get("props", {}).get("pageProps", {}).get("state", {}).get("data", {}).get("entity", {})
         title = entity.get("name") or entity.get("title") or "Spotify Playlist"
         
-        track_list = entity.get("trackList", [])
+        track_list = entity.get("trackList") or []
         tracks = []
-        for t in track_list:
+        if track_list:
+            for t in track_list:
+                tracks.append({
+                    "title": t.get("title", "Unknown"),
+                    "artist": t.get("subtitle", "Unknown"),
+                    "album": None,
+                    "spotify_url": None
+                })
+        elif resource_type == "track" and (entity.get("name") or entity.get("title")):
+            artists = entity.get("artists") or []
+            artist_names = ", ".join(a.get("name", "") for a in artists if a and a.get("name")) or entity.get("subtitle") or "Unknown"
             tracks.append({
-                "title": t.get("title", "Unknown"),
-                "artist": t.get("subtitle", "Unknown"),
+                "title": title,
+                "artist": artist_names,
                 "album": None,
-                "spotify_url": None
+                "spotify_url": url,
             })
         if tracks:
             logger.info(f"Embed fallback: found {len(tracks)} tracks for '{title}'")
@@ -340,19 +350,19 @@ def _authorized_headers(token: str) -> Dict[str, str]:
 
 
 def extract_resource(url: str) -> Tuple[str, str]:
-    """Return (resource_type, id) where resource_type in {playlist, album, artist}."""
+    """Return (resource_type, id) where resource_type in {playlist, album, artist, track}."""
     if not url:
         raise SpotifyAPIError("Spotify URL is required")
     url = url.strip()
 
     # URI forms
-    for kind in ("playlist", "album", "artist"):
+    for kind in ("playlist", "album", "artist", "track"):
         m = re.search(rf"spotify:{kind}:([A-Za-z0-9]+)", url)
         if m:
             return kind, m.group(1)
 
     # Web URLs
-    for kind in ("playlist", "album", "artist"):
+    for kind in ("playlist", "album", "artist", "track"):
         m = re.search(rf"{kind}/([A-Za-z0-9]+)", url)
         if m:
             return kind, m.group(1)
@@ -416,6 +426,8 @@ def _fetch_album_meta(album_id: str, token: str) -> Dict:
         _TOKEN_CACHE["access_token"] = None
         token = _request_token()
         resp = requests.get(url, headers=_authorized_headers(token), params=params, timeout=10)
+    if _is_restricted_playlist_response(resp.status_code, resp.text):
+        raise SpotifyAPIError("__playlist_access_restricted__")
     if resp.status_code != 200:
         raise SpotifyAPIError(f"Spotify album fetch failed ({resp.status_code}): {resp.text}")
     return resp.json()
@@ -480,6 +492,8 @@ def _fetch_album_tracks(album_id: str, token: str, max_items: int = 200) -> List
             token = _request_token()
             headers = _authorized_headers(token)
             resp = requests.get(url, headers=headers, params=params, timeout=10)
+        if _is_restricted_playlist_response(resp.status_code, resp.text):
+            raise SpotifyAPIError("__playlist_access_restricted__")
         if resp.status_code != 200:
             raise SpotifyAPIError(f"Spotify album tracks fetch failed ({resp.status_code}): {resp.text}")
         data = resp.json()
@@ -513,6 +527,8 @@ def _fetch_artist_top_tracks(artist_id: str, token: str, max_items: int = 50) ->
         _TOKEN_CACHE["access_token"] = None
         token = _request_token()
         resp = requests.get(url, headers=_authorized_headers(token), params=params, timeout=10)
+    if _is_restricted_playlist_response(resp.status_code, resp.text):
+        raise SpotifyAPIError("__playlist_access_restricted__")
     if resp.status_code != 200:
         raise SpotifyAPIError(f"Spotify artist tracks fetch failed ({resp.status_code}): {resp.text}")
     data = resp.json()
@@ -535,6 +551,50 @@ def _fetch_artist_top_tracks(artist_id: str, token: str, max_items: int = 50) ->
     return tracks
 
 
+def _fetch_track_meta(track_id: str, token: str) -> Dict:
+    url = f"{_API_BASE}/tracks/{track_id}"
+    params = {"market": "US"}
+    resp = requests.get(url, headers=_authorized_headers(token), params=params, timeout=10)
+    if resp.status_code == 401:
+        _TOKEN_CACHE["access_token"] = None
+        token = _request_token()
+        resp = requests.get(url, headers=_authorized_headers(token), params=params, timeout=10)
+    if _is_restricted_playlist_response(resp.status_code, resp.text):
+        raise SpotifyAPIError("__playlist_access_restricted__")
+    if resp.status_code != 200:
+        raise SpotifyAPIError(f"Spotify track fetch failed ({resp.status_code}): {resp.text}")
+    return resp.json()
+
+
+def _fallback_restricted_details(url: str, resource_type: str, resource_id: str) -> Dict:
+    """Resolve tracks via Spotify embed or YouTube Music when Spotify API restricts access."""
+    oembed_title = _oembed_title(url) or f"spotify_{resource_type}_{resource_id[:8]}"
+    tracks, yt_title = _get_tracks_from_embed(url)
+
+    if not tracks and resource_type in {"playlist", "album"}:
+        logger.warning(
+            f"Spotify API blocked {resource_type} '{oembed_title}' (restricted access). "
+            "Falling back to YouTube Music."
+        )
+        tracks, yt_title = _ytmusic_tracks_for_query(oembed_title)
+
+    if not tracks:
+        raise SpotifyAPIError(
+            f"{resource_type.capitalize()} '{oembed_title}' is blocked by Spotify API access restrictions and could not be read "
+            "with the app's current auth mode. Fallbacks also found no matching tracks. "
+            "To avoid this for more collections, connect a Spotify account through OAuth, configure an sp_dc cookie, "
+            "or apply for Extended Quota Mode on the Spotify Developer Dashboard."
+        )
+    return {
+        "playlist_title": yt_title or oembed_title,
+        "description": f"Fallback for restricted Spotify {resource_type} '{oembed_title}'",
+        "owner": f"Spotify restricted {resource_type} (via Fallback)",
+        "track_count": len(tracks),
+        "tracks": tracks,
+        "source_type": resource_type,
+    }
+
+
 def get_playlist_details(url: str) -> Dict:
     resource_type, resource_id = extract_resource(url)
     token = _get_token()
@@ -554,67 +614,80 @@ def get_playlist_details(url: str) -> Dict:
         except SpotifyAPIError as e:
             if not _is_restricted_playlist_error(e):
                 raise
-            
-            # Restricted playlist — try Embed fallback first to get actual tracks
-            oembed_title = _oembed_title(url) or f"spotify_playlist_{resource_id[:8]}"
-            tracks, yt_title = _get_tracks_from_embed(url)
-            
-            if not tracks:
-                # If embed fails, try YouTube Music fallback
-                logger.warning(
-                    f"Spotify API blocked playlist '{oembed_title}' (restricted access). "
-                    "Falling back to YouTube Music."
-                )
-                tracks, yt_title = _ytmusic_tracks_for_query(oembed_title)
-            
-            if not tracks:
-                raise SpotifyAPIError(
-                    f"Playlist '{oembed_title}' is blocked by Spotify API access restrictions and could not be read "
-                    "with the app's current auth mode. Fallbacks also found no matching tracks. "
-                    "To avoid this for more playlists, connect a Spotify account through OAuth, configure an sp_dc cookie, "
-                    "or apply for Extended Quota Mode on the Spotify Developer Dashboard."
-                )
-            return {
-                "playlist_title": yt_title or oembed_title,
-                "description": f"Fallback for restricted Spotify playlist '{oembed_title}'",
-                "owner": "Spotify restricted playlist (via Fallback)",
-                "track_count": len(tracks),
-                "tracks": tracks,
-                "source_type": "playlist",
-            }
+            return _fallback_restricted_details(url, resource_type, resource_id)
 
     if resource_type == "album":
-        meta = _fetch_album_meta(resource_id, token)
-        tracks = _fetch_album_tracks(resource_id, token)
-        artist_names = ", ".join([a.get("name") for a in meta.get("artists", []) if a]) or None
-        return {
-            "playlist_title": meta.get("name", "Spotify album"),
-            "description": meta.get("label"),
-            "owner": artist_names,
-            "track_count": meta.get("total_tracks", len(tracks)),
-            "tracks": tracks,
-            "source_type": "album",
-        }
+        try:
+            meta = _fetch_album_meta(resource_id, token)
+            tracks = _fetch_album_tracks(resource_id, token)
+            artist_names = ", ".join([a.get("name") for a in meta.get("artists", []) if a]) or None
+            return {
+                "playlist_title": meta.get("name", "Spotify album"),
+                "description": meta.get("label"),
+                "owner": artist_names,
+                "track_count": meta.get("total_tracks", len(tracks)),
+                "tracks": tracks,
+                "source_type": "album",
+            }
+        except SpotifyAPIError as e:
+            if not _is_restricted_playlist_error(e):
+                raise
+            return _fallback_restricted_details(url, resource_type, resource_id)
 
     if resource_type == "artist":
-        # Use top tracks for artists to provide a meaningful list.
-        tracks = _fetch_artist_top_tracks(resource_id, token)
-        artist_meta = requests.get(f"{_API_BASE}/artists/{resource_id}", headers=_authorized_headers(token), timeout=10)
-        if artist_meta.status_code == 401:
-            _TOKEN_CACHE["access_token"] = None
-            token = _request_token()
+        try:
+            # Use top tracks for artists to provide a meaningful list.
+            tracks = _fetch_artist_top_tracks(resource_id, token)
             artist_meta = requests.get(f"{_API_BASE}/artists/{resource_id}", headers=_authorized_headers(token), timeout=10)
-        if artist_meta.status_code != 200:
-            raise SpotifyAPIError(f"Spotify artist fetch failed ({artist_meta.status_code}): {artist_meta.text}")
-        meta = artist_meta.json()
-        return {
-            "playlist_title": meta.get("name", "Spotify artist"),
-            "description": None,
-            "owner": meta.get("name"),
-            "track_count": len(tracks),
-            "tracks": tracks,
-            "source_type": "artist",
-        }
+            if artist_meta.status_code == 401:
+                _TOKEN_CACHE["access_token"] = None
+                token = _request_token()
+                artist_meta = requests.get(f"{_API_BASE}/artists/{resource_id}", headers=_authorized_headers(token), timeout=10)
+            if _is_restricted_playlist_response(artist_meta.status_code, artist_meta.text):
+                raise SpotifyAPIError("__playlist_access_restricted__")
+            if artist_meta.status_code != 200:
+                raise SpotifyAPIError(f"Spotify artist fetch failed ({artist_meta.status_code}): {artist_meta.text}")
+            meta = artist_meta.json()
+            return {
+                "playlist_title": meta.get("name", "Spotify artist"),
+                "description": None,
+                "owner": meta.get("name"),
+                "track_count": len(tracks),
+                "tracks": tracks,
+                "source_type": "artist",
+            }
+        except SpotifyAPIError as e:
+            if not _is_restricted_playlist_error(e):
+                raise
+            return _fallback_restricted_details(url, resource_type, resource_id)
+
+    if resource_type == "track":
+        try:
+            meta = _fetch_track_meta(resource_id, token)
+            name = meta.get("name", "Spotify track")
+            artists = meta.get("artists") or []
+            artist_names = ", ".join([a.get("name") for a in artists if a]) or "Unknown"
+            album_name = (meta.get("album") or {}).get("name")
+            spotify_url = (meta.get("external_urls") or {}).get("spotify") or url
+            return {
+                "playlist_title": name,
+                "description": album_name,
+                "owner": artist_names,
+                "track_count": 1,
+                "tracks": [
+                    {
+                        "title": name,
+                        "artist": artist_names,
+                        "album": album_name,
+                        "spotify_url": spotify_url,
+                    }
+                ],
+                "source_type": "track",
+            }
+        except SpotifyAPIError as e:
+            if not _is_restricted_playlist_error(e):
+                raise
+            return _fallback_restricted_details(url, resource_type, resource_id)
 
     raise SpotifyAPIError("Unsupported Spotify resource type")
 

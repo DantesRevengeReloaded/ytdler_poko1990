@@ -28,8 +28,11 @@ const settingsState = {
   reduceMotion: false,
   sizeFormat: 'adaptive',
   timeFormat: 'relative',
-  theme: 'dark'
+  theme: 'dark',
+  notifyOnComplete: true
 };
+let auditLogOpen = false;
+let auditLogLoaded = false;
 const LIBRARY_PAGE_SIZE = 60;
 const libraryState = {
   allFiles: [],
@@ -38,6 +41,7 @@ const libraryState = {
   selectedCategory: 'all',
   selectedSubfolder: 'all',
   selectedSort: 'default',
+  searchQuery: '',
   visibleCount: LIBRARY_PAGE_SIZE,
 };
 const playerState = {
@@ -46,6 +50,7 @@ const playerState = {
   currentPath: '',
   currentTrack: null,
   isPlaying: false,
+  isSeeking: false,
 };
 const HISTORY_PAGE_SIZE = 60;
 const historyState = {
@@ -61,14 +66,79 @@ function createJobId() {
   return `job-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-function ensureStatusVisible() {
-  const panel = $('#live-status');
-  if (!panel) return;
-  panel.style.display = 'block';
+function renderBellState() {
+  const bellBtn = $('#notify-bell-btn');
+  if (!bellBtn) return;
+  const enabled = settingsState.notifyOnComplete !== false;
+  bellBtn.classList.toggle('is-muted', !enabled);
+  bellBtn.setAttribute('aria-pressed', String(enabled));
+  bellBtn.setAttribute('aria-label', enabled ? 'Download completion alerts enabled' : 'Download completion alerts muted');
+  bellBtn.title = enabled ? 'Download completion alerts: On' : 'Download completion alerts: Off';
+}
+
+function clearBellUnread() {
+  const dot = $('#notify-bell-dot');
+  if (dot) dot.hidden = true;
+}
+
+function playCompletionChime() {
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [587.33, 880];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.11);
+      gain.gain.setValueAtTime(0.001, now + idx * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + idx * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.11 + 0.28);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.11);
+      osc.stop(now + idx * 0.11 + 0.3);
+    });
+    setTimeout(() => { ctx.close().catch(() => {}); }, 800);
+  } catch {}
+}
+
+function triggerJobDoneAlert(title, body, isError = false) {
+  if (settingsState.notifyOnComplete === false) return;
+  const bellBtn = $('#notify-bell-btn');
+  const dot = $('#notify-bell-dot');
+  if (dot) dot.hidden = false;
+  if (bellBtn) {
+    bellBtn.classList.remove('is-ringing');
+    void bellBtn.offsetWidth;
+    bellBtn.classList.add('is-ringing');
+    setTimeout(() => bellBtn.classList.remove('is-ringing'), 1500);
+  }
+  playCompletionChime();
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    try {
+      new Notification(title, { body, tag: isError ? 'poko-job-error' : 'poko-job-done' });
+    } catch {}
+  }
+}
+
+function setAuditLogOpen(isOpen) {
+  auditLogOpen = Boolean(isOpen);
+  const toggle = $('#audit-log-toggle');
+  const content = $('#audit-log-content');
+  const statusEl = $('#audit-log-status');
+  if (toggle) toggle.setAttribute('aria-expanded', String(auditLogOpen));
+  if (content) content.hidden = !auditLogOpen;
+  if (statusEl) statusEl.textContent = auditLogOpen ? 'Expanded' : 'Collapsed';
+  if (auditLogOpen && !auditLogLoaded) {
+    auditLogLoaded = true;
+    loadHistory(false);
+  }
 }
 
 function renderStatus() {
-  ensureStatusVisible();
   const progressEl = $('#live-progress');
   const textEl = $('#live-progress-text');
   const jobEl = $('#status-job-label');
@@ -78,6 +148,17 @@ function renderStatus() {
   const pillLabel = $('#status-pill-label');
   const liveStatus = $('#live-status');
   if (!progressEl || !textEl || !jobEl || !phaseEl || !countsEl || !pill || !pillLabel || !liveStatus) return;
+
+  const working = Boolean(statusState.job && !['idle', 'done', 'error'].includes(statusState.phase));
+  const completed = statusState.phase === 'done';
+  const errored = statusState.phase === 'error';
+
+  liveStatus.hidden = !working;
+  if (!working) {
+    liveStatus.classList.remove('is-active', 'is-done', 'is-error');
+    pill.classList.remove('pill-busy', 'pill-done', 'pill-error');
+    return;
+  }
 
   progressEl.classList.toggle('indeterminate', !!statusState.indeterminate);
   progressEl.style.width = statusState.indeterminate ? '38%' : `${statusState.progress || 0}%`;
@@ -89,28 +170,12 @@ function renderStatus() {
   phaseEl.textContent = statusState.phaseLabel;
   countsEl.textContent = statusState.countLabel || '-';
 
-  const working = statusState.job && !['idle', 'done', 'error'].includes(statusState.phase);
-  const completed = statusState.phase === 'done';
-  const errored = statusState.phase === 'error';
-
   pill.classList.remove('pill-busy', 'pill-done', 'pill-error');
   liveStatus.classList.remove('is-active', 'is-done', 'is-error');
 
-  if (working) {
-    pillLabel.textContent = 'In Progress';
-    pill.classList.add('pill-busy');
-    liveStatus.classList.add('is-active');
-  } else if (completed) {
-    pillLabel.textContent = 'Completed';
-    pill.classList.add('pill-done');
-    liveStatus.classList.add('is-done');
-  } else if (errored) {
-    pillLabel.textContent = 'Error';
-    pill.classList.add('pill-error');
-    liveStatus.classList.add('is-error');
-  } else {
-    pillLabel.textContent = 'Idle';
-  }
+  pillLabel.textContent = 'In Progress';
+  pill.classList.add('pill-busy');
+  liveStatus.classList.add('is-active');
 }
 
 function loadSettings() {
@@ -218,10 +283,31 @@ function renderSettingsVisibility() {
   }
 }
 
+async function loadSpotifyAuthStatus() {
+  const statusEl = $('#spotify-auth-status');
+  if (!statusEl) return;
+  try {
+    const res = await fetch('/api/v1/spotify/auth/status');
+    if (!res.ok) throw new Error('status check failed');
+    const data = await res.json();
+    const parts = [];
+    if (data.sp_dc_configured) parts.push('sp_dc active');
+    if (data.connected) parts.push('OAuth connected');
+    else if (data.has_refresh_token) parts.push('OAuth refreshable');
+    const ok = parts.length > 0;
+    statusEl.textContent = ok ? parts.join(' · ') : 'Not connected';
+    statusEl.classList.toggle('is-ok', ok);
+  } catch {
+    statusEl.textContent = 'Unavailable';
+    statusEl.classList.remove('is-ok');
+  }
+}
+
 function openSettings() {
   if (isSettingsOpen) return;
   isSettingsOpen = true;
   renderSettingsVisibility();
+  loadSpotifyAuthStatus();
 }
 
 function closeSettings() {
@@ -338,7 +424,7 @@ function startPolling(job, jobId) {
 
 async function postDownload() {
   const url = $('#unified-url').value.trim();
-  if (!isValidUrl(url, ['https://www.youtube.com/', 'https://youtube.com/'])) {
+  if (!isValidUrl(url, ['https://www.youtube.com/', 'https://youtube.com/', 'https://m.youtube.com/', 'https://music.youtube.com/', 'https://youtu.be/'])) {
     showToast('Enter a valid YouTube URL.', 'error');
     return;
   }
@@ -384,11 +470,13 @@ async function postDownload() {
 
     clearInputs(['#unified-url']);
     showToast('Download complete', 'success');
+    triggerJobDoneAlert('Download complete', basename(data.filepath || data.title || 'Media file saved'));
     await refreshData();
   } catch (err) {
     const msg = err.message || 'Download failed';
     setStatus('single', { phase: 'error', phaseLabel: 'Error', message: msg, progress: 0, indeterminate: false, countLabel: '-' });
     showToast(msg, 'error');
+    triggerJobDoneAlert('Download failed', msg, true);
   }
 
   stopPolling();
@@ -398,7 +486,8 @@ async function postDownload() {
 
 async function postPlaylist() {
   const url = $('#unified-url').value.trim();
-  if (!isValidUrl(url, ['https://www.youtube.com/playlist', 'https://youtube.com/playlist'])) {
+  const isYtHost = isValidUrl(url, ['https://www.youtube.com/', 'https://youtube.com/', 'https://m.youtube.com/', 'https://music.youtube.com/']);
+  if (!isYtHost || !url.includes('list=')) {
     showToast('Enter a valid YouTube playlist URL.', 'error');
     return;
   }
@@ -444,11 +533,13 @@ async function postPlaylist() {
 
     clearInputs(['#unified-url']);
     showToast(`Playlist downloaded (${data.count || 0} items)`, 'success');
+    triggerJobDoneAlert('Playlist download complete', `${data.playlist_title || 'Playlist'}: ${data.count || 0} items`);
     await refreshData();
   } catch (err) {
     const msg = err.message || 'Playlist failed';
     setStatus('playlist', { phase: 'error', phaseLabel: 'Error', message: msg, progress: 0, indeterminate: false, countLabel: '-' });
     showToast(msg, 'error');
+    triggerJobDoneAlert('Playlist download failed', msg, true);
   }
 
   stopPolling();
@@ -506,19 +597,20 @@ async function mirrorSpotifyPlaylist() {
       countLabel: `${done}/${count || '?'}`,
     });
 
-    $('#unified-status').textContent = `${data.playlist_title || 'Spotify list'}: ${done}/${count} tracks.`;
     clearInputs(['#unified-url']);
     showToast(`${done}/${count} tracks mirrored`, 'success');
+    triggerJobDoneAlert('Spotify download complete', `${data.playlist_title || 'Spotify list'}: ${done}/${count} tracks`);
     await refreshData();
   } catch (err) {
     const msg = err.message || 'Spotify mirror failed';
-    $('#unified-status').textContent = msg;
     setStatus('spotify', { phase: 'error', phaseLabel: 'Error', message: msg, progress: 0, indeterminate: false, countLabel: '-' });
     showToast(msg, 'error');
+    triggerJobDoneAlert('Spotify download failed', msg, true);
   }
 
   setButtonLoading('#unified-submit', false, 'Download Spotify list');
   stopPolling();
+  $('#unified-status').textContent = '';
 }
 
 async function loadStats() {
@@ -527,10 +619,10 @@ async function loadStats() {
 
   try {
     const [statsRes, breakdownRes, dHistRes, sHistRes] = await Promise.all([
-      fetch('/api/v1/stats'),
-      fetch('/api/v1/stats/breakdown'),
-      fetch('/api/v1/downloads/history?limit=1'),
-      fetch('/api/v1/spotify/history?limit=1'),
+      fetch('/api/v1/stats', { cache: 'no-store' }),
+      fetch('/api/v1/stats/breakdown', { cache: 'no-store' }),
+      fetch('/api/v1/downloads/history?limit=1', { cache: 'no-store' }),
+      fetch('/api/v1/spotify/history?limit=1', { cache: 'no-store' }),
     ]);
 
     if (!statsRes.ok) throw new Error('Failed to load stats');
@@ -592,12 +684,22 @@ function renderQueueSummary(data) {
   const el = $('#queue-summary');
   if (!el) return;
 
-  const lastD = data.lastDownload ? formatDate(data.lastDownload.downloaded_date) : 'None';
-  const lastS = data.lastSpotify ? formatDate(data.lastSpotify.downloaded_date) : 'None';
+  const lastDDate = data.lastDownload ? formatDate(data.lastDownload.downloaded_date) : 'None';
+  const lastDTitle = data.lastDownload?.title ? data.lastDownload.title : '';
+  const lastSDate = data.lastSpotify ? formatDate(data.lastSpotify.downloaded_date) : 'None';
+  const lastSTitle = data.lastSpotify?.track_title ? `${data.lastSpotify.track_title}${data.lastSpotify.artist ? ` · ${data.lastSpotify.artist}` : ''}` : '';
 
   el.innerHTML = `
-    <div class="queue-row"><span>Last download</span><strong>${escapeHtml(lastD)}</strong></div>
-    <div class="queue-row"><span>Last Spotify mirror</span><strong>${escapeHtml(lastS)}</strong></div>
+    <div class="queue-row">
+      <span>Last YouTube download (${data.downloads || 0})</span>
+      <strong title="${escapeAttr(lastDTitle || lastDDate)}">${escapeHtml(lastDTitle || lastDDate)}</strong>
+      ${lastDTitle ? `<span class="queue-row-meta">${escapeHtml(lastDDate)}</span>` : ''}
+    </div>
+    <div class="queue-row">
+      <span>Last Spotify mirror (${data.spotify || 0})</span>
+      <strong title="${escapeAttr(lastSTitle || lastSDate)}">${escapeHtml(lastSTitle || lastSDate)}</strong>
+      ${lastSTitle ? `<span class="queue-row-meta">${escapeHtml(lastSDate)}</span>` : ''}
+    </div>
   `;
 }
 
@@ -626,7 +728,12 @@ async function loadLibrary(isSilent = false) {
       playerState.queue = [];
       renderPlayerState();
       body.innerHTML = '<div class="state-card">No files yet. Start with a single or playlist download.</div>';
-      if (selector) selector.innerHTML = '<option value="all">All playlists</option>';
+      if (selector) selector.innerHTML = '<option value="all">All Downloads</option>';
+      const subSelect = $('#library-subfolder-select');
+      if (subSelect) {
+        subSelect.innerHTML = '<option value="all">No folders</option>';
+        subSelect.disabled = true;
+      }
       if (summary) summary.textContent = 'No tracks found.';
       if (loadMoreBtn) loadMoreBtn.hidden = true;
       return;
@@ -876,6 +983,21 @@ function playNextTrack() {
   }
 }
 
+function updateActiveLibraryRows() {
+  const body = $('#library-body');
+  if (!body) return;
+  body.querySelectorAll('.lib-row').forEach((row) => {
+    const isAudio = row.dataset.type === 'audio';
+    const isActive = row.dataset.path === playerState.currentPath;
+    row.classList.toggle('is-active', isActive);
+    const badge = row.querySelector('.lib-badge');
+    if (badge) {
+      badge.classList.toggle('is-live', isActive);
+      badge.textContent = isActive ? (playerState.isPlaying ? 'Playing' : 'Paused') : (isAudio ? 'Audio' : 'Video');
+    }
+  });
+}
+
 function renderLibraryRows() {
   const body = $('#library-body');
   const summary = $('#library-summary');
@@ -892,8 +1014,13 @@ function renderLibraryRows() {
     return;
   }
 
+  const query = (libraryState.searchQuery || '').trim().toLowerCase();
+  const filteredFiles = query
+    ? selected.files.filter((f) => (f.name || '').toLowerCase().includes(query) || (f.path || '').toLowerCase().includes(query))
+    : selected.files;
+
   // Sort files before taking visible subset
-  let sortedFiles = [...selected.files];
+  let sortedFiles = [...filteredFiles];
   if (libraryState.selectedSort === 'a-z') {
     sortedFiles.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   } else if (libraryState.selectedSort === 'z-a') {
@@ -908,19 +1035,19 @@ function renderLibraryRows() {
 
   const visible = sortedFiles.slice(0, libraryState.visibleCount);
   
-  const totalSize = selected.files.reduce((acc, item) => acc + (Number(item.size_mb) || 0), 0);
-  const latestModified = selected.files.reduce((max, item) => Math.max(max, Number(item.modified) || 0), 0);
+  const totalSize = filteredFiles.reduce((acc, item) => acc + (Number(item.size_mb) || 0), 0);
+  const latestModified = filteredFiles.reduce((max, item) => Math.max(max, Number(item.modified) || 0), 0);
   const latest = latestModified ? formatDate(latestModified) : '-';
   const label = libraryState.selectedCategory === 'all' ? 'All Downloads' : 
                 libraryState.groups[libraryState.selectedCategory]?.label + 
                 (libraryState.selectedSubfolder === 'all' ? '' : ` / ${libraryState.selectedSubfolder}`);
 
   if (summary) {
-    summary.textContent = `${label} · ${selected.files.length} tracks · ${totalSize.toFixed(2)} MB · Updated ${latest}`;
+    summary.textContent = `${label} · ${filteredFiles.length} tracks · ${formatSize(totalSize)} · Updated ${latest}`;
   }
 
   if (!visible.length) {
-    body.innerHTML = '<div class="state-card">No tracks in this playlist.</div>';
+    body.innerHTML = `<div class="state-card">${query ? 'No tracks match your search.' : 'No tracks in this playlist.'}</div>`;
     if (loadMoreBtn) loadMoreBtn.hidden = true;
     return;
   }
@@ -946,7 +1073,7 @@ function renderLibraryRows() {
   }).join('');
 
   if (loadMoreBtn) {
-    loadMoreBtn.hidden = libraryState.visibleCount >= selected.files.length;
+    loadMoreBtn.hidden = libraryState.visibleCount >= sortedFiles.length;
   }
 }
 
@@ -954,15 +1081,17 @@ function encodeFilePath(path) {
   return path.split('/').map(encodeURIComponent).join('/');
 }
 
-async function loadHistory() {
+async function loadHistory(isSilent = false) {
   const body = $('#history-body');
   const sourceSelect = $('#history-source-select');
   const groupSelect = $('#history-group-select');
   const summary = $('#history-summary');
   const loadMoreBtn = $('#history-load-more');
   if (!body) return;
-  body.innerHTML = '<div class="state-card">Loading history...</div>';
-  if (summary) summary.textContent = 'Loading history summary...';
+  if (!isSilent && body.innerHTML.trim() === '') {
+    body.innerHTML = '<div class="state-card">Loading history...</div>';
+    if (summary) summary.textContent = 'Loading history summary...';
+  }
 
   historyState.tab = sourceSelect ? sourceSelect.value : historyState.tab;
 
@@ -1123,60 +1252,52 @@ function renderResult(data, variant) {
   const body = $('#result-body');
   const kindBadge = $('#result-kind');
   const result = $('#result');
-  if (!body || !kindBadge || !result) return;
+  if (!body || !kindBadge || !result || !data) return;
 
+  let rows = [];
   if (variant === 'playlist') {
     const items = data.items || [];
     const count = data.count != null ? data.count : items.length;
     kindBadge.textContent = `${count} items`;
-    body.innerHTML = [
+    rows = [
       rowMarkup('Playlist', data.playlist_title || 'Playlist'),
       rowMarkup('Files saved', `${count}`),
       rowMarkup('Type', items[0]?.kind || 'playlist'),
       rowMarkup('Duration', data.duration_seconds != null ? `${data.duration_seconds.toFixed(1)} s` : 'n/a'),
-    ].join('');
+    ];
   } else if (variant === 'spotify') {
     const total = data.track_count || (data.tracks ? data.tracks.length : 0);
     const done = data.downloaded != null ? data.downloaded : total;
     kindBadge.textContent = `${done}/${total || '?'} tracks`;
-    body.innerHTML = [
+    rows = [
       rowMarkup('Collection', data.playlist_title || 'Spotify collection'),
       rowMarkup('Owner', data.owner || 'n/a'),
       rowMarkup('Source', data.source_type || 'playlist'),
       rowMarkup('Tracks saved', `${done}/${total || '?'}`),
-      rowMarkup('Manifest', data.manifest_path || data.manifest || 'n/a'),
-    ].join('');
+      rowMarkup('Manifest', basename(data.manifest_path || data.manifest || '') || 'n/a'),
+    ];
   } else {
     kindBadge.textContent = data.kind || 'download';
-    body.innerHTML = [
+    rows = [
       rowMarkup('Title', data.title || 'Unknown'),
       rowMarkup('Kind', data.kind || 'n/a'),
       rowMarkup('Size', data.size_mb != null ? formatSize(data.size_mb) : 'n/a'),
       rowMarkup('Duration', data.duration_minutes != null ? `${data.duration_minutes.toFixed(2)} min` : 'n/a'),
       rowMarkup('Saved as', basename(data.filepath || 'n/a')),
-    ].join('');
+    ];
   }
 
-  result.hidden = false;
+  body.innerHTML = rows.join('');
+  result.hidden = rows.length === 0;
 }
 
 function clearResult() {
   const result = $('#result');
   const body = $('#result-body');
   const badge = $('#result-kind');
-  if (body) {
-    body.innerHTML = `
-      <div class="empty-state">
-        <div class="empty-icon">
-          <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        </div>
-        <h4>Ready to download</h4>
-        <p class="muted">Enter a URL and start a download. The summary will appear here.</p>
-      </div>
-    `;
-  }
+  if (body) body.innerHTML = '';
   if (badge) badge.textContent = 'Waiting';
-  if (result) result.hidden = false;
+  if (result) result.hidden = true;
 }
 
 function rowMarkup(label, value) {
@@ -1313,7 +1434,10 @@ function showToast(message, type) {
 function clearInputs(ids) {
   (ids || []).forEach((id) => {
     const el = $(id);
-    if (el) el.value = '';
+    if (el) {
+      el.value = '';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
   });
 }
 
@@ -1478,17 +1602,89 @@ function scheduleAutoRefresh() {
   }, AUTO_REFRESH_MS);
 }
 
-async function refreshData(isAutoRefresh = false) {
-  await Promise.all([loadStats(), loadLibrary(isAutoRefresh), loadHistory(), loadOutputRoot()]);
+async function refreshData(isSilent = false) {
+  const tasks = [loadStats(), loadLibrary(isSilent), loadOutputRoot()];
+  if (auditLogOpen) {
+    auditLogLoaded = true;
+    tasks.push(loadHistory(isSilent));
+  } else {
+    auditLogLoaded = false;
+  }
+  await Promise.all(tasks);
 }
 
 function bindEvents() {
-  $('#unified-submit')?.addEventListener('click', () => {
+  const triggerDownload = () => {
+    const submitBtn = $('#unified-submit');
+    if (submitBtn && submitBtn.disabled) return;
+    clearBellUnread();
     const service = $('#service-type').value;
     if (service === 'single') postDownload();
     else if (service === 'playlist') postPlaylist();
     else if (service === 'spotify') mirrorSpotifyPlaylist();
+  };
+
+  $('#notify-bell-btn')?.addEventListener('click', async () => {
+    const dot = $('#notify-bell-dot');
+    if (dot && !dot.hidden) {
+      clearBellUnread();
+      return;
+    }
+    settingsState.notifyOnComplete = settingsState.notifyOnComplete === false;
+    saveSettings();
+    renderBellState();
+    if (settingsState.notifyOnComplete) {
+      if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+        try { await Notification.requestPermission(); } catch {}
+      }
+      playCompletionChime();
+      showToast('Download completion alerts enabled', 'success');
+    } else {
+      showToast('Download completion alerts muted', 'error');
+    }
   });
+
+  $('#audit-log-toggle')?.addEventListener('click', () => {
+    setAuditLogOpen(!auditLogOpen);
+  });
+
+  $('#btn-spotify-connect')?.addEventListener('click', () => {
+    window.open('/api/v1/spotify/auth/login', '_blank', 'noopener,noreferrer');
+    const onFocus = () => {
+      loadSpotifyAuthStatus();
+      window.removeEventListener('focus', onFocus);
+    };
+    window.addEventListener('focus', onFocus);
+  });
+
+  $('#btn-spotify-refresh-auth')?.addEventListener('click', () => {
+    loadSpotifyAuthStatus();
+  });
+
+  $('#unified-submit')?.addEventListener('click', triggerDownload);
+
+  const urlInput = $('#unified-url');
+  const urlClearBtn = $('#unified-url-clear');
+  if (urlInput && urlClearBtn) {
+    const syncClearBtn = () => {
+      urlClearBtn.hidden = !urlInput.value.trim();
+    };
+    urlInput.addEventListener('input', syncClearBtn);
+    urlInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        triggerDownload();
+      }
+    });
+    urlClearBtn.addEventListener('click', () => {
+      urlInput.value = '';
+      syncClearBtn();
+      urlInput.focus();
+    });
+    syncClearBtn();
+  }
+
+  $('#result-close')?.addEventListener('click', clearResult);
   
   $('#service-type')?.addEventListener('change', (e) => {
     const service = e.target.value;
@@ -1532,7 +1728,13 @@ function bindEvents() {
     updateAmbientLayer();
   });
 
-  $('#refresh-stats')?.addEventListener('click', loadStats);
+  $('#refresh-stats')?.addEventListener('click', async () => {
+    const btn = $('#refresh-stats');
+    if (btn) btn.disabled = true;
+    await Promise.all([loadStats(), loadOutputRoot()]);
+    if (btn) btn.disabled = false;
+    showToast('Workspace summary refreshed', 'success');
+  });
   $('#refresh-library')?.addEventListener('click', loadLibrary);
   $('#library-playlist-select')?.addEventListener('change', (e) => {
     libraryState.selectedCategory = e.target.value;
@@ -1551,6 +1753,11 @@ function bindEvents() {
     libraryState.visibleCount = LIBRARY_PAGE_SIZE;
     renderLibraryRows();
   });
+  $('#library-search')?.addEventListener('input', (e) => {
+    libraryState.searchQuery = e.target.value || '';
+    libraryState.visibleCount = LIBRARY_PAGE_SIZE;
+    renderLibraryRows();
+  });
   $('#output-root')?.addEventListener('click', async () => {
     try {
       await fetch('/api/v1/files/open-root', { method: 'POST' });
@@ -1559,16 +1766,77 @@ function bindEvents() {
     }
   });
   
-  $('#btn-open-logs')?.addEventListener('click', async () => {
-    try {
-      await fetch('/api/v1/system/open-logs', { method: 'POST' });
-    } catch (e) {
-      console.error('Failed to open logs:', e);
+let cachedLogLines = [];
+
+function renderLogLines() {
+  const body = $('#logs-body');
+  const filter = $('#logs-level-filter')?.value || 'ALL';
+  if (!body) return;
+
+  const filtered = cachedLogLines.filter((line) => {
+    if (filter === 'ERROR') return line.includes(' - ERROR - ');
+    if (filter === 'WARNING') return line.includes(' - ERROR - ') || line.includes(' - WARNING - ');
+    if (filter === 'INFO') return line.includes(' - INFO - ');
+    return true;
+  });
+
+  if (!filtered.length) {
+    body.innerHTML = '<div class="state-card">No matching log entries found.</div>';
+    return;
+  }
+
+  body.innerHTML = filtered.map((line) => {
+    const cls = line.includes(' - ERROR - ') ? ' is-error' : line.includes(' - WARNING - ') ? ' is-warning' : '';
+    return `<div class="log-line${cls}">${escapeHtml(line)}</div>`;
+  }).join('');
+}
+
+async function loadLogsModal() {
+  const body = $('#logs-body');
+  const meta = $('#logs-meta');
+  if (body) body.innerHTML = '<div class="state-card">Loading logs...</div>';
+  try {
+    const res = await fetch('/api/v1/system/logs?limit=300');
+    if (!res.ok) throw new Error('Failed to load logs');
+    const data = await res.json();
+    cachedLogLines = data.lines || [];
+    if (meta) meta.textContent = `Newest to oldest · showing ${cachedLogLines.length} of ${data.total_lines || cachedLogLines.length} lines`;
+    renderLogLines();
+  } catch (err) {
+    if (body) body.innerHTML = `<div class="state-card error">Failed to load logs: ${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function openLogsModal() {
+  const modal = $('#logs-modal');
+  const backdrop = $('#logs-backdrop');
+  if (!modal || !backdrop) return;
+  closeSettings();
+  modal.hidden = false;
+  backdrop.hidden = false;
+  loadLogsModal();
+}
+
+function closeLogsModal() {
+  const modal = $('#logs-modal');
+  const backdrop = $('#logs-backdrop');
+  if (modal) modal.hidden = true;
+  if (backdrop) backdrop.hidden = true;
+}
+
+  $('#btn-open-logs')?.addEventListener('click', openLogsModal);
+  $('#logs-close')?.addEventListener('click', closeLogsModal);
+  $('#logs-backdrop')?.addEventListener('click', closeLogsModal);
+  $('#logs-refresh')?.addEventListener('click', loadLogsModal);
+  $('#logs-level-filter')?.addEventListener('change', renderLogLines);
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('#logs-modal') && !$('#logs-modal').hidden) {
+      closeLogsModal();
     }
   });
   
   $('#btn-update-core')?.addEventListener('click', async (e) => {
-    const btn = e.target;
+    const btn = e.currentTarget;
     btn.disabled = true;
     btn.textContent = 'Updating...';
     try {
@@ -1576,20 +1844,20 @@ function bindEvents() {
       const data = await res.json();
       if (res.ok) {
         if (data.details && data.details.includes('Requirement already satisfied')) {
-          alert('yt-dlp is already up to date!');
+          showToast('yt-dlp is already up to date.', 'success');
           btn.textContent = 'Up to date';
         } else {
-          alert('Successfully updated yt-dlp!\\n\\n' + data.details);
+          showToast('Successfully updated yt-dlp!', 'success');
           btn.textContent = 'Updated!';
         }
         setTimeout(() => { btn.textContent = 'Update yt-dlp'; btn.disabled = false; }, 3000);
       } else {
-        alert('Update failed: ' + data.detail);
+        showToast(`Update failed: ${data.detail || 'Unknown error'}`, 'error');
         btn.textContent = 'Update Failed';
         setTimeout(() => { btn.textContent = 'Update yt-dlp'; btn.disabled = false; }, 3000);
       }
     } catch (err) {
-      alert('Update error: ' + err);
+      showToast(`Update error: ${err.message || err}`, 'error');
       btn.textContent = 'Update yt-dlp';
       btn.disabled = false;
     }
@@ -1616,18 +1884,27 @@ function bindEvents() {
   $('#player-shuffle')?.addEventListener('click', () => {
     if (!playerState.queue || playerState.queue.length === 0) return;
     const current = playerState.currentTrack;
-    // Shuffle the remaining queue
-    playerState.queue.sort(() => Math.random() - 0.5);
-    // Move current track to start so it doesn't repeat immediately
-    if (current) {
-       const idx = playerState.queue.findIndex(t => t.path === current.path);
-       if (idx > -1) {
-         playerState.queue.splice(idx, 1);
-         playerState.queue.unshift(current);
-       }
-       playerState.currentIndex = 0;
+    for (let i = playerState.queue.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [playerState.queue[i], playerState.queue[j]] = [playerState.queue[j], playerState.queue[i]];
     }
-    playNextTrack();
+    if (current) {
+      const idx = playerState.queue.findIndex((t) => t.path === current.path);
+      if (idx > -1) {
+        playerState.queue.splice(idx, 1);
+        playerState.queue.unshift(current);
+      }
+      playerState.currentIndex = 0;
+      if (playerState.queue.length > 1) playNextTrack();
+    } else {
+      playTrackAt(0);
+    }
+  });
+  $('#player-seek')?.addEventListener('pointerdown', () => {
+    playerState.isSeeking = true;
+  });
+  $('#player-seek')?.addEventListener('pointerup', () => {
+    playerState.isSeeking = false;
   });
   $('#player-seek')?.addEventListener('input', (event) => {
     const player = $('#audio-player');
@@ -1635,6 +1912,9 @@ function bindEvents() {
     const nextValue = Number(event.target.value) || 0;
     if (player) player.currentTime = nextValue;
     if (currentTime) currentTime.textContent = formatPlaybackTime(nextValue);
+  });
+  $('#player-seek')?.addEventListener('change', () => {
+    playerState.isSeeking = false;
   });
   $('#audio-player')?.addEventListener('loadedmetadata', () => {
     const player = $('#audio-player');
@@ -1647,6 +1927,7 @@ function bindEvents() {
     duration.textContent = formatPlaybackTime(total);
   });
   $('#audio-player')?.addEventListener('timeupdate', () => {
+    if (playerState.isSeeking) return;
     const player = $('#audio-player');
     const seek = $('#player-seek');
     const currentTime = $('#player-current-time');
@@ -1658,12 +1939,12 @@ function bindEvents() {
   $('#audio-player')?.addEventListener('play', () => {
     playerState.isPlaying = true;
     renderPlayerState();
-    renderLibraryRows();
+    updateActiveLibraryRows();
   });
   $('#audio-player')?.addEventListener('pause', () => {
     playerState.isPlaying = false;
     renderPlayerState();
-    renderLibraryRows();
+    updateActiveLibraryRows();
   });
   $('#audio-player')?.addEventListener('ended', () => {
     if (playerState.currentIndex >= 0 && playerState.currentIndex < playerState.queue.length - 1) {
@@ -1672,7 +1953,15 @@ function bindEvents() {
     }
     playerState.isPlaying = false;
     renderPlayerState();
-    renderLibraryRows();
+    updateActiveLibraryRows();
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.code !== 'Space') return;
+    const tag = (event.target && event.target.tagName || '').toLowerCase();
+    if (['input', 'select', 'textarea', 'button', 'a'].includes(tag)) return;
+    if (!playerState.currentTrack) return;
+    event.preventDefault();
+    togglePlayerPlayback();
   });
   $('#refresh-history')?.addEventListener('click', loadHistory);
   $('#history-source-select')?.addEventListener('change', (e) => {
@@ -1697,6 +1986,8 @@ function bindEvents() {
 async function init() {
   loadSettings();
   applySettings();
+  renderBellState();
+  setAuditLogOpen(false);
   bindEvents();
   initSettings();
   initSettingsPopover();
@@ -1704,8 +1995,6 @@ async function init() {
   renderStatus();
 
   await refreshData();
-
-  if (settingsState.autoRefresh) scheduleAutoRefresh();
 }
 
 init();
