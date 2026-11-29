@@ -1,0 +1,10 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PokoDler
+Comment=Download singles or playlists as audio/video
+Exec=/path/to/ytdler/run.sh
+Icon=/path/to/ytdler/app/web/static/poko3.png
+Terminal=false
+Categories=AudioVideo;
+StartupWMClass=PokoDler

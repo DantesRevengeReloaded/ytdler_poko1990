@@ -74,6 +74,37 @@ http://127.0.0.1:8000
 
 ---
 
+## Ubuntu Desktop Launcher
+
+You can add PokoDler to your Ubuntu app menu using the included `PokoDler.desktop.example` template.
+
+1. Make sure `run.sh` is executable:
+
+```bash
+chmod +x run.sh
+```
+
+2. Copy the example desktop entry into your user applications directory:
+
+```bash
+cp PokoDler.desktop.example ~/.local/share/applications/PokoDler.desktop
+```
+
+3. Edit `~/.local/share/applications/PokoDler.desktop` and replace `/path/to/ytdler` in both `Exec=` and `Icon=` with the actual path to your repository folder (you can check it by running `pwd` inside the project).
+
+4. Make the launcher executable and refresh the desktop menu cache:
+
+```bash
+chmod +x ~/.local/share/applications/PokoDler.desktop
+update-desktop-database ~/.local/share/applications
+```
+
+> If you ever move the project folder to a new location, update the `Exec=` and `Icon=` paths in `~/.local/share/applications/PokoDler.desktop`.
+>
+> The launcher sets `Terminal=false` and `StartupWMClass=PokoDler` so it opens as a standalone app window under the PokoDler dock icon (without a visible terminal), and closing the app window automatically stops the local server.
+
+---
+
 ## Configuration
 
 Copy `.env.example` to `.env` and fill in the values you need.
@@ -149,6 +180,7 @@ Current stack:
 │   ├── main.py
 │   └── models.py
 ├── images/
+├── PokoDler.desktop.example
 ├── run.sh
 ├── setup_db.sh
 ├── requirements.txt
