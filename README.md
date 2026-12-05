@@ -11,7 +11,8 @@
 <p align="center">
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-0f172a?style=flat-square">
   <img alt="Frontend" src="https://img.shields.io/badge/frontend-Vanilla%20JS-0f172a?style=flat-square">
-  <img alt="Database" src="https://img.shields.io/badge/database-PostgreSQL-0f172a?style=flat-square">
+  <img alt="Database" src="https://img.shields.io/badge/database-SQLite-0f172a?style=flat-square">
+  <img alt="Desktop" src="https://img.shields.io/badge/desktop-Ubuntu%20%7C%20Windows-0f172a?style=flat-square">
   <img alt="Downloader" src="https://img.shields.io/badge/downloader-yt--dlp-0f172a?style=flat-square">
 </p>
 
@@ -39,37 +40,38 @@ The frontend is intentionally simple:
 
 ---
 
-## Quick Start
+## Quick Start (Ubuntu & Windows)
 
 Requirements:
 
-- Python 3.11+
-- PostgreSQL
-- FFmpeg on `PATH`
+- Python 3.11+ (FFmpeg is bundled automatically via `imageio-ffmpeg`; SQLite is built into Python)
 
 Install:
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env
 ```
 
-Run:
+Launch as a native desktop app:
 
 ```bash
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+python3 launcher.py
 ```
 
-Or use the helper script:
+Optional flags:
+
+- `python3 launcher.py --browser` — open in your default web browser instead of a native `pywebview` window
+- `python3 launcher.py --headless` — run the local server only
+
+Build standalone executables:
+
+- **Ubuntu / Linux:** `bash packaging/build_linux.sh` → `dist/PokoDler/PokoDler`
+- **Windows (PowerShell):** `powershell -File packaging\build_windows.ps1` → `dist\PokoDler\PokoDler.exe`
+
+Migrating legacy PostgreSQL history to SQLite:
 
 ```bash
-./run.sh
-```
-
-Open:
-
-```text
-http://127.0.0.1:8000
+python3 scripts/migrate_pg_to_sqlite.py
 ```
 
 ---

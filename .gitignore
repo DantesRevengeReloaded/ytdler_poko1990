@@ -1,12 +1,16 @@
 /venv
 
+/dist
+/build
+
 /downloads
 
 **/__pycache__/
 
 /__pycache__
 
-/tests
+tests/test.py
+.pytest_cache/
 
 /legacy_code
 

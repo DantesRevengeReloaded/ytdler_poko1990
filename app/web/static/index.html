@@ -99,6 +99,16 @@
               <option value="320">320 kbps</option>
             </select>
           </div>
+
+          <div class="row" id="unified-fmt-row">
+            <label for="unified-format">Format</label>
+            <select id="unified-format">
+              <option value="mp3" selected>MP3</option>
+              <option value="m4a">M4A (AAC)</option>
+              <option value="opus">Opus</option>
+              <option value="flac">FLAC (Lossless)</option>
+            </select>
+          </div>
         </div>
         
         <div class="helper" id="unified-helper">Saves into the singles output folder.</div>
@@ -112,10 +122,14 @@
       <section class="card-glass live-status" id="live-status" hidden>
         <div class="card-head">
           <div><p class="eyebrow">Live activity</p><h3>Active job monitor</h3></div>
-          <span id="status-pill" class="pill status-pill">
-            <span class="status-pill-dot" aria-hidden="true"></span>
-            <span id="status-pill-label">Idle</span>
-          </span>
+          <div class="job-actions-bar">
+            <button id="retry-failed-job" class="btn-ghost btn-retry-job" type="button" hidden>Retry failed</button>
+            <button id="cancel-active-job" class="btn-ghost btn-cancel-job" type="button" hidden>Cancel</button>
+            <span id="status-pill" class="pill status-pill">
+              <span class="status-pill-dot" aria-hidden="true"></span>
+              <span id="status-pill-label">Idle</span>
+            </span>
+          </div>
         </div>
         <div class="status-row">
           <div class="status-row-top">
@@ -128,6 +142,7 @@
           <div class="progress"><div id="live-progress" class="progress-fill"></div></div>
           <div id="live-progress-text" class="progress-text">No work in progress</div>
         </div>
+        <div id="job-queue-list" class="job-queue-list" hidden></div>
       </section>
 
       <section class="card-glass result-card" id="result" hidden>
@@ -146,6 +161,10 @@
       <section class="card-glass workspace-card" id="library-card">
         <div class="card-head">
           <div><p class="eyebrow">Workspace</p><h3>Library</h3></div>
+          <div class="job-actions-bar">
+            <button id="library-export-m3u" class="btn-ghost btn-retry-job" type="button" hidden>Export .m3u</button>
+            <button id="library-delete-folder" class="btn-ghost btn-cancel-job" type="button" hidden>Delete folder</button>
+          </div>
         </div>
         <div class="library-controls">
           <div class="library-control-grid">
@@ -296,7 +315,47 @@
     </div>
 
     <div class="settings-section">
-      <p class="settings-section-title">System</p>
+      <p class="settings-section-title">Downloads &amp; Credentials</p>
+      <div class="settings-field settings-field-col">
+        <span>Download folder</span>
+        <div class="settings-input-row">
+          <input id="setting-download-dir" type="text" class="settings-text-input" placeholder="/path/to/downloads" autocomplete="off" />
+          <button id="btn-browse-download-dir" class="btn-ghost" type="button" hidden>Browse</button>
+        </div>
+      </div>
+      <div class="settings-inline-grid">
+        <label class="settings-field">
+          <span>Max concurrent</span>
+          <input id="setting-max-concurrent" type="number" class="settings-text-input" min="1" max="10" value="3" />
+        </label>
+        <label class="settings-field">
+          <span>Cleanup days (0=off)</span>
+          <input id="setting-cleanup-days" type="number" class="settings-text-input" min="0" max="3650" value="0" />
+        </label>
+      </div>
+      <label class="settings-field settings-field-col">
+        <span>Spotify Client ID</span>
+        <input id="setting-spotify-client-id" type="text" class="settings-text-input" placeholder="Optional Spotify app client ID" autocomplete="off" />
+      </label>
+      <label class="settings-field settings-field-col">
+        <span>Spotify Client Secret</span>
+        <input id="setting-spotify-client-secret" type="password" class="settings-text-input" placeholder="Leave blank to keep existing" autocomplete="off" />
+      </label>
+      <label class="settings-field settings-field-col">
+        <span>Spotify sp_dc Cookie</span>
+        <input id="setting-spotify-sp-dc" type="password" class="settings-text-input" placeholder="Leave blank to keep existing" autocomplete="off" />
+      </label>
+      <div class="settings-save-row">
+        <button id="btn-save-backend-settings" class="btn-primary" type="button" style="padding: 6px 14px; font-size: 0.84rem;">Save Settings</button>
+        <span id="backend-settings-status" class="muted" style="font-size: 0.78rem;"></span>
+      </div>
+    </div>
+
+    <div class="settings-section">
+      <p class="settings-section-title">System &amp; Diagnostics</p>
+      <div id="system-diagnostics" class="diagnostics-grid">
+        <span class="muted">Loading diagnostics...</span>
+      </div>
       <label class="settings-field">
         <span>Core Packages</span>
         <button id="btn-update-core" class="btn-golden" style="padding: 4px 12px; font-size: 0.9rem;">Update yt-dlp</button>

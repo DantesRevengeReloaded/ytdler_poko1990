@@ -9,6 +9,8 @@ class DownloadRequest(BaseModel):
     kind: str = Field("audio", description="audio or video")
     resolution: Optional[str] = Field(None, description="e.g. 360p or highest for video")
     bitrate: Optional[str] = Field(None, description="audio bitrate, e.g. 192 or 320")
+    audio_format: Optional[str] = Field("mp3", description="audio codec: mp3, m4a, opus, flac")
+    force_redownload: bool = Field(False, description="skip deduplication archive")
     job_id: Optional[str] = Field(None, description="Client-supplied job id for progress tracking")
 
 
@@ -45,6 +47,8 @@ class PlaylistDownloadRequest(BaseModel):
     kind: str = Field("audio", description="audio or video")
     resolution: Optional[str] = Field(None, description="resolution for video; highest by default")
     bitrate: Optional[str] = Field(None, description="audio bitrate, e.g. 192 or 320")
+    audio_format: Optional[str] = Field("mp3", description="audio codec: mp3, m4a, opus, flac")
+    force_redownload: bool = Field(False, description="skip deduplication archive")
     job_id: Optional[str] = Field(None, description="Client-supplied job id for progress tracking")
 
 
@@ -82,6 +86,10 @@ class ProgressSnapshot(BaseModel):
     total: int | None = None
     completed: int | None = None
     progress_percent: float | None = None
+    speed: str | None = None
+    eta: str | None = None
+    failed_count: int = 0
+    can_retry: bool = False
     started_at: datetime | None = None
     updated_at: datetime | None = None
     error: str | None = None
@@ -145,7 +153,9 @@ class SpotifyMirrorRequest(BaseModel):
     url: str = Field(..., description="Spotify playlist/album/artist URL or URI")
     kind: str = Field("audio", description="audio or video")
     resolution: str | None = Field(None, description="resolution for video; highest by default")
-    bitrate: str | None = Field("192", description="MP3 bitrate for mirrored downloads")
+    bitrate: str | None = Field("192", description="Audio bitrate for mirrored downloads")
+    audio_format: str | None = Field("mp3", description="audio codec: mp3, m4a, opus, flac")
+    force_redownload: bool = Field(False, description="skip deduplication archive")
     job_id: str | None = Field(None, description="Client-supplied job id for progress tracking")
 
 

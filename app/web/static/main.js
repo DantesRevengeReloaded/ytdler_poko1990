@@ -138,6 +138,14 @@ function setAuditLogOpen(isOpen) {
   }
 }
 
+const ACTIVE_JOB_PHASES = new Set(['queued', 'start', 'metadata', 'downloading', 'postprocessing', 'finishing']);
+const liveJobs = new Map();
+const handledTerminalJobs = new Set();
+let activeJobId = null;
+let retryableJobId = null;
+let jobEventSource = null;
+let jobReconnectTimer = null;
+
 function renderStatus() {
   const progressEl = $('#live-progress');
   const textEl = $('#live-progress-text');
@@ -147,16 +155,25 @@ function renderStatus() {
   const pill = $('#status-pill');
   const pillLabel = $('#status-pill-label');
   const liveStatus = $('#live-status');
+  const cancelBtn = $('#cancel-active-job');
+  const retryBtn = $('#retry-failed-job');
+  const queueList = $('#job-queue-list');
   if (!progressEl || !textEl || !jobEl || !phaseEl || !countsEl || !pill || !pillLabel || !liveStatus) return;
 
-  const working = Boolean(statusState.job && !['idle', 'done', 'error'].includes(statusState.phase));
-  const completed = statusState.phase === 'done';
-  const errored = statusState.phase === 'error';
+  const working = Boolean(statusState.job && !['idle', 'done', 'error', 'cancelled', 'interrupted'].includes(statusState.phase));
+  const showRetry = Boolean(retryableJobId && !working);
 
-  liveStatus.hidden = !working;
-  if (!working) {
+  liveStatus.hidden = !working && !showRetry;
+  if (cancelBtn) cancelBtn.hidden = !working || !activeJobId;
+  if (retryBtn) retryBtn.hidden = !showRetry;
+
+  if (!working && !showRetry) {
     liveStatus.classList.remove('is-active', 'is-done', 'is-error');
     pill.classList.remove('pill-busy', 'pill-done', 'pill-error');
+    if (queueList) {
+      queueList.hidden = true;
+      queueList.innerHTML = '';
+    }
     return;
   }
 
@@ -173,9 +190,39 @@ function renderStatus() {
   pill.classList.remove('pill-busy', 'pill-done', 'pill-error');
   liveStatus.classList.remove('is-active', 'is-done', 'is-error');
 
-  pillLabel.textContent = 'In Progress';
-  pill.classList.add('pill-busy');
-  liveStatus.classList.add('is-active');
+  if (working) {
+    pillLabel.textContent = statusState.phase === 'queued' ? 'Queued' : 'In Progress';
+    pill.classList.add('pill-busy');
+    liveStatus.classList.add('is-active');
+  } else {
+    pillLabel.textContent = 'Partial Failure';
+    pill.classList.add('pill-error');
+    liveStatus.classList.add('is-error');
+  }
+
+  // Render additional queued/active jobs if more than 1 is active
+  if (queueList) {
+    const otherActive = Array.from(liveJobs.values()).filter(
+      (j) => ACTIVE_JOB_PHASES.has(j.phase) && j.job_id !== activeJobId
+    );
+    queueList.hidden = otherActive.length === 0;
+    queueList.innerHTML = otherActive
+      .map((j) => {
+        const title = escapeHtml(j.playlist_title || jobLabels[j.job_type] || 'Job');
+        const sub = escapeHtml(`${j.phase || 'queued'} — ${j.message || 'Waiting...'}`);
+        return `<div class="job-queue-item">
+          <div class="job-queue-item-meta">
+            <span class="job-queue-item-title">${title}</span>
+            <span class="job-queue-item-sub">${sub}</span>
+          </div>
+          <button class="btn-ghost btn-cancel-job" type="button" data-cancel-job="${escapeHtml(j.job_id)}">Cancel</button>
+        </div>`;
+      })
+      .join('');
+    queueList.querySelectorAll('[data-cancel-job]').forEach((btn) => {
+      btn.addEventListener('click', () => cancelJobById(btn.getAttribute('data-cancel-job')));
+    });
+  }
 }
 
 function loadSettings() {
@@ -308,6 +355,106 @@ function openSettings() {
   isSettingsOpen = true;
   renderSettingsVisibility();
   loadSpotifyAuthStatus();
+  loadBackendSettings();
+  loadDiagnostics();
+}
+
+async function loadBackendSettings() {
+  try {
+    const res = await fetch('/api/v1/settings', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    const dirEl = $('#setting-download-dir');
+    const concEl = $('#setting-max-concurrent');
+    const cleanEl = $('#setting-cleanup-days');
+    const cidEl = $('#setting-spotify-client-id');
+    const secEl = $('#setting-spotify-client-secret');
+    const spdcEl = $('#setting-spotify-sp-dc');
+    const browseBtn = $('#btn-browse-download-dir');
+
+    if (dirEl) dirEl.value = data.download_dir || '';
+    if (concEl) concEl.value = String(data.max_concurrent_downloads || 3);
+    if (cleanEl) cleanEl.value = String(data.cleanup_days || 0);
+    if (cidEl) cidEl.value = data.spotify_client_id || '';
+    if (secEl) {
+      secEl.value = '';
+      secEl.placeholder = data.has_spotify_secret
+        ? `Saved (${data.spotify_client_secret_masked})`
+        : 'Optional Spotify client secret';
+    }
+    if (spdcEl) {
+      spdcEl.value = '';
+      spdcEl.placeholder = data.has_spotify_sp_dc
+        ? `Saved (${data.spotify_sp_dc_masked})`
+        : 'Optional sp_dc cookie';
+    }
+    if (browseBtn) {
+      browseBtn.hidden = !(window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder);
+    }
+  } catch {}
+}
+
+async function saveBackendSettings() {
+  const statusEl = $('#backend-settings-status');
+  const payload = {
+    download_dir: $('#setting-download-dir')?.value.trim() || undefined,
+    max_concurrent_downloads: Number($('#setting-max-concurrent')?.value || 3),
+    cleanup_days: Number($('#setting-cleanup-days')?.value || 0),
+    spotify_client_id: $('#setting-spotify-client-id')?.value.trim(),
+  };
+  const secretVal = $('#setting-spotify-client-secret')?.value.trim();
+  if (secretVal) payload.spotify_client_secret = secretVal;
+  const spdcVal = $('#setting-spotify-sp-dc')?.value.trim();
+  if (spdcVal) payload.spotify_sp_dc = spdcVal;
+
+  try {
+    if (statusEl) statusEl.textContent = 'Saving...';
+    const res = await fetch('/api/v1/settings', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) throw new Error(await readApiError(res, 'Could not save settings'));
+    if (statusEl) statusEl.textContent = 'Saved';
+    showToast('Settings saved', 'success');
+    await Promise.all([loadBackendSettings(), loadDiagnostics(), loadSpotifyAuthStatus(), refreshData()]);
+  } catch (err) {
+    if (statusEl) statusEl.textContent = err.message || 'Save failed';
+    showToast(err.message || 'Could not save settings', 'error');
+  }
+}
+
+async function loadDiagnostics() {
+  const container = $('#system-diagnostics');
+  if (!container) return;
+  try {
+    const res = await fetch('/api/v1/system/diagnostics', { cache: 'no-store' });
+    if (!res.ok) throw new Error('Diagnostics unavailable');
+    const d = await res.json();
+    const ffmpegCls = d.ffmpeg_available ? 'diag-ok' : 'diag-warn';
+    const ffmpegText = d.ffmpeg_available ? 'Ready' : 'Missing';
+    const diskText = d.disk_free_gb != null ? `${d.disk_free_gb} GB free` : 'Unknown';
+    container.innerHTML = `
+      <div class="diag-item">
+        <span class="diag-label">FFmpeg</span>
+        <span class="diag-value ${ffmpegCls}">${escapeHtml(ffmpegText)}</span>
+      </div>
+      <div class="diag-item">
+        <span class="diag-label">yt-dlp</span>
+        <span class="diag-value">${escapeHtml(d.yt_dlp_version || 'unknown')}</span>
+      </div>
+      <div class="diag-item">
+        <span class="diag-label">SQLite DB</span>
+        <span class="diag-value">${escapeHtml(`${d.db_size_mb ?? 0} MB`)}</span>
+      </div>
+      <div class="diag-item">
+        <span class="diag-label">Disk Space</span>
+        <span class="diag-value">${escapeHtml(diskText)}</span>
+      </div>
+    `;
+  } catch {
+    container.innerHTML = '<span class="muted">Could not load diagnostics.</span>';
+  }
 }
 
 function closeSettings() {
@@ -382,44 +529,183 @@ function stopPolling() {
   }
 }
 
-function startPolling(job, jobId) {
-  stopPolling();
-  const tick = async () => {
-    try {
-      const res = await fetch(`/api/v1/downloads/progress/${jobId}`);
-      if (res.status === 404) return;
-      if (!res.ok) throw new Error('progress fetch failed');
-      const data = await res.json();
-      const total = data.total || 0;
-      const completed = data.completed || 0;
-      const percent = data.progress_percent != null ? data.progress_percent : total ? (completed / total) * 100 : statusState.progress;
-      const label = data.phase === 'done' ? 'Completed' : data.phase === 'error' ? 'Error' : data.phase || 'Working';
-      const counts = total ? `${completed}/${total}` : '-';
-      let message = data.message || 'Working...';
-
-      if (data.job_type === 'playlist' && total) {
-        message = `${data.playlist_title || 'Playlist'}: ${completed}/${total} items`;
-      } else if (data.job_type === 'spotify' && total) {
-        message = `${data.playlist_title || 'Spotify list'}: ${completed}/${total} tracks`;
-      }
-
-      setStatus(job, {
-        phase: data.phase,
-        phaseLabel: label,
-        message,
-        progress: percent,
-        indeterminate: !total,
-        countLabel: counts,
-      });
-
-      if (data.phase === 'done' || data.phase === 'error') stopPolling();
-    } catch {
-      stopPolling();
+function syncActiveJobDisplay() {
+  const activeList = Array.from(liveJobs.values()).filter((j) => ACTIVE_JOB_PHASES.has(j.phase));
+  if (activeList.length === 0) {
+    activeJobId = null;
+    if (!retryableJobId) {
+      statusState = { ...defaultStatus };
     }
+    renderStatus();
+    return;
+  }
+
+  // Prefer currently running job over queued jobs
+  const primary = activeList.find((j) => j.phase !== 'queued') || activeList[0];
+  activeJobId = primary.job_id;
+  const total = primary.total || 0;
+  const completed = primary.completed || 0;
+  const percent = primary.progress_percent != null
+    ? primary.progress_percent
+    : total ? (completed / total) * 100 : 0;
+
+  const metaParts = [];
+  if (total) metaParts.push(`${completed}/${total}`);
+  if (primary.speed) metaParts.push(primary.speed);
+  if (primary.eta) metaParts.push(`ETA ${primary.eta}`);
+  const countLabel = metaParts.length ? metaParts.join(' · ') : (percent ? `${Math.round(percent)}%` : '-');
+
+  const phaseMap = {
+    queued: 'Queued',
+    start: 'Starting',
+    metadata: 'Fetching metadata',
+    downloading: 'Downloading',
+    postprocessing: 'Converting',
+    finishing: 'Finalizing',
   };
 
-  tick();
-  progressTimer = setInterval(tick, POLL_INTERVAL_MS);
+  setStatus(primary.job_type || 'single', {
+    phase: primary.phase || 'downloading',
+    phaseLabel: phaseMap[primary.phase] || primary.phase || 'Working',
+    message: primary.message || 'Working...',
+    progress: percent,
+    indeterminate: primary.phase === 'queued' || primary.phase === 'metadata' || (!total && !percent),
+    countLabel,
+  });
+}
+
+async function handleJobUpdate(job, isSnapshot = false) {
+  if (!job || !job.job_id) return;
+  const prev = liveJobs.get(job.job_id);
+  liveJobs.set(job.job_id, job);
+
+  const isTerminal = ['done', 'error', 'cancelled', 'interrupted'].includes(job.phase);
+  const wasActive = prev && ACTIVE_JOB_PHASES.has(prev.phase);
+
+  if (isTerminal && !isSnapshot && !handledTerminalJobs.has(job.job_id) && (wasActive || job.result)) {
+    handledTerminalJobs.add(job.job_id);
+    if (job.phase === 'done') {
+      if (job.result) renderResult(job.result, job.job_type);
+      retryableJobId = job.can_retry ? job.job_id : null;
+      if (retryableJobId) {
+        setStatus(job.job_type || 'playlist', {
+          phase: 'done',
+          phaseLabel: 'Completed with failures',
+          message: `${job.message} — ${job.failed_count || 1} failed`,
+          progress: 100,
+          indeterminate: false,
+          countLabel: `${job.failed_count || 1} failed`,
+        });
+      }
+      showToast(job.message || 'Download complete', 'success');
+      triggerJobDoneAlert('Download complete', job.message || 'Media saved');
+      await refreshData();
+    } else if (job.phase === 'cancelled') {
+      retryableJobId = null;
+      showToast(job.message || 'Download cancelled', 'info');
+      await refreshData();
+    } else if (job.phase === 'error') {
+      retryableJobId = job.can_retry ? job.job_id : null;
+      if (job.result) renderResult(job.result, job.job_type);
+      const msg = job.error || job.message || 'Download failed';
+      showToast(msg, 'error');
+      triggerJobDoneAlert('Download failed', msg, true);
+      await refreshData();
+    }
+  } else if (isTerminal && isSnapshot) {
+    handledTerminalJobs.add(job.job_id);
+  }
+
+  syncActiveJobDisplay();
+}
+
+function connectJobStream() {
+  if (typeof EventSource === 'undefined') return;
+  if (jobEventSource) {
+    try { jobEventSource.close(); } catch {}
+    jobEventSource = null;
+  }
+  if (jobReconnectTimer) {
+    clearTimeout(jobReconnectTimer);
+    jobReconnectTimer = null;
+  }
+
+  const es = new EventSource('/api/v1/jobs/events');
+  jobEventSource = es;
+
+  es.addEventListener('snapshot', (ev) => {
+    try {
+      const payload = JSON.parse(ev.data || '{}');
+      (payload.jobs || []).forEach((j) => handleJobUpdate(j, true));
+    } catch {}
+  });
+
+  es.addEventListener('job_update', (ev) => {
+    try {
+      const job = JSON.parse(ev.data || '{}');
+      handleJobUpdate(job, false);
+    } catch {}
+  });
+
+  es.onerror = () => {
+    try { es.close(); } catch {}
+    jobEventSource = null;
+    if (!jobReconnectTimer) {
+      jobReconnectTimer = setTimeout(() => {
+        jobReconnectTimer = null;
+        connectJobStream();
+      }, 3000);
+    }
+  };
+}
+
+async function cancelJobById(jobId) {
+  if (!jobId) return;
+  try {
+    const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+    if (!res.ok) throw new Error(await readApiError(res, 'Cancel failed'));
+    showToast('Cancelling download...', 'info');
+  } catch (err) {
+    showToast(err.message || 'Could not cancel job', 'error');
+  }
+}
+
+async function retryFailedJobById(jobId) {
+  if (!jobId) return;
+  try {
+    const res = await fetch(`/api/v1/jobs/${encodeURIComponent(jobId)}/retry-failed`, { method: 'POST' });
+    if (!res.ok) throw new Error(await readApiError(res, 'Retry failed'));
+    const job = await res.json();
+    retryableJobId = null;
+    handleJobUpdate(job, false);
+    showToast('Retrying failed tracks...', 'info');
+  } catch (err) {
+    showToast(err.message || 'Could not retry failed tracks', 'error');
+  }
+}
+
+async function enqueueDownload(endpoint, body, submitLabel, errorContext) {
+  clearResult();
+  retryableJobId = null;
+  setButtonLoading('#unified-submit', true, submitLabel);
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await readApiError(res, 'Request failed', errorContext));
+    const job = await res.json();
+    liveJobs.set(job.job_id, job);
+    syncActiveJobDisplay();
+    clearInputs(['#unified-url']);
+    showToast('Added to download queue', 'info');
+  } catch (err) {
+    showToast(err.message || 'Could not queue download', 'error');
+  } finally {
+    setButtonLoading('#unified-submit', false, submitLabel);
+    $('#unified-status').textContent = '';
+  }
 }
 
 async function postDownload() {
@@ -428,60 +714,18 @@ async function postDownload() {
     showToast('Enter a valid YouTube URL.', 'error');
     return;
   }
-
-  clearResult();
-  const jobId = createJobId();
-  setButtonLoading('#unified-submit', true, 'Download');
-  setStatus('single', {
-    phase: 'metadata',
-    phaseLabel: 'Fetching metadata',
-    message: 'Reading video details...',
-    progress: 12,
-    indeterminate: true,
-    countLabel: '-',
-  });
-  startPolling('single', jobId);
-
-  try {
-    const res = await fetch('/api/v1/downloads/', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url,
-        kind: $('#unified-kind').value,
-        resolution: $('#unified-resolution').value,
-        bitrate: $('#unified-bitrate').value,
-        job_id: jobId,
-      }),
-    });
-
-    if (!res.ok) throw new Error(await readApiError(res, 'Request failed'));
-
-    const data = await res.json();
-    renderResult(data, 'single');
-    setStatus('single', {
-      phase: 'done',
-      phaseLabel: 'Completed',
-      message: `Saved ${basename(data.filepath || data.title || 'file')}`,
-      progress: 100,
-      indeterminate: false,
-      countLabel: '1/1',
-    });
-
-    clearInputs(['#unified-url']);
-    showToast('Download complete', 'success');
-    triggerJobDoneAlert('Download complete', basename(data.filepath || data.title || 'Media file saved'));
-    await refreshData();
-  } catch (err) {
-    const msg = err.message || 'Download failed';
-    setStatus('single', { phase: 'error', phaseLabel: 'Error', message: msg, progress: 0, indeterminate: false, countLabel: '-' });
-    showToast(msg, 'error');
-    triggerJobDoneAlert('Download failed', msg, true);
-  }
-
-  stopPolling();
-  setButtonLoading('#unified-submit', false, 'Download');
-  $('#unified-status').textContent = '';
+  await enqueueDownload(
+    '/api/v1/jobs/enqueue/single',
+    {
+      url,
+      kind: $('#unified-kind').value,
+      resolution: $('#unified-resolution').value,
+      bitrate: $('#unified-bitrate').value,
+      audio_format: $('#unified-format')?.value || 'mp3',
+      job_id: createJobId(),
+    },
+    'Download'
+  );
 }
 
 async function postPlaylist() {
@@ -491,60 +735,18 @@ async function postPlaylist() {
     showToast('Enter a valid YouTube playlist URL.', 'error');
     return;
   }
-
-  clearResult();
-  const jobId = createJobId();
-  setButtonLoading('#unified-submit', true, 'Download Playlist');
-  setStatus('playlist', {
-    phase: 'metadata',
-    phaseLabel: 'Fetching metadata',
-    message: 'Reading playlist details...',
-    progress: 10,
-    indeterminate: true,
-    countLabel: '-',
-  });
-  startPolling('playlist', jobId);
-
-  try {
-    const res = await fetch('/api/v1/downloads/playlist', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url,
-        kind: $('#unified-kind').value,
-        resolution: $('#unified-resolution').value,
-        bitrate: $('#unified-bitrate').value,
-        job_id: jobId,
-      }),
-    });
-
-    if (!res.ok) throw new Error(await readApiError(res, 'Playlist request failed'));
-
-    const data = await res.json();
-    renderResult(data, 'playlist');
-    setStatus('playlist', {
-      phase: 'done',
-      phaseLabel: 'Completed',
-      message: `Downloaded ${data.count || 0} items from ${data.playlist_title || 'playlist'}`,
-      progress: 100,
-      indeterminate: false,
-      countLabel: `${data.count || 0}/${data.count || 0}`,
-    });
-
-    clearInputs(['#unified-url']);
-    showToast(`Playlist downloaded (${data.count || 0} items)`, 'success');
-    triggerJobDoneAlert('Playlist download complete', `${data.playlist_title || 'Playlist'}: ${data.count || 0} items`);
-    await refreshData();
-  } catch (err) {
-    const msg = err.message || 'Playlist failed';
-    setStatus('playlist', { phase: 'error', phaseLabel: 'Error', message: msg, progress: 0, indeterminate: false, countLabel: '-' });
-    showToast(msg, 'error');
-    triggerJobDoneAlert('Playlist download failed', msg, true);
-  }
-
-  stopPolling();
-  setButtonLoading('#unified-submit', false, 'Download Playlist');
-  $('#unified-status').textContent = '';
+  await enqueueDownload(
+    '/api/v1/jobs/enqueue/playlist',
+    {
+      url,
+      kind: $('#unified-kind').value,
+      resolution: $('#unified-resolution').value,
+      bitrate: $('#unified-bitrate').value,
+      audio_format: $('#unified-format')?.value || 'mp3',
+      job_id: createJobId(),
+    },
+    'Download Playlist'
+  );
 }
 
 async function mirrorSpotifyPlaylist() {
@@ -553,64 +755,19 @@ async function mirrorSpotifyPlaylist() {
     showToast('Enter a valid Spotify URL.', 'error');
     return;
   }
-
-  clearResult();
-  const jobId = createJobId();
-  setButtonLoading('#unified-submit', true, 'Download Spotify list');
-  setStatus('spotify', {
-    phase: 'metadata',
-    phaseLabel: 'Fetching Spotify',
-    message: 'Gathering collection details...',
-    progress: 18,
-    indeterminate: true,
-    countLabel: '-',
-  });
-  startPolling('spotify', jobId);
-
-  try {
-    const kind = $('#unified-kind').value;
-    const res = await fetch('/api/v1/spotify/mirror', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        url,
-        kind,
-        resolution: $('#unified-resolution').value,
-        bitrate: $('#unified-bitrate').value || '192',
-        job_id: jobId,
-      }),
-    });
-
-    if (!res.ok) throw new Error(await readApiError(res, 'Spotify mirror failed', 'spotify'));
-
-    const data = await res.json();
-    renderResult(data, 'spotify');
-    const count = data.track_count || 0;
-    const done = data.downloaded || 0;
-
-    setStatus('spotify', {
-      phase: 'done',
-      phaseLabel: 'Completed',
-      message: `${data.playlist_title || 'Spotify list'}: ${done}/${count} tracks`,
-      progress: 100,
-      indeterminate: false,
-      countLabel: `${done}/${count || '?'}`,
-    });
-
-    clearInputs(['#unified-url']);
-    showToast(`${done}/${count} tracks mirrored`, 'success');
-    triggerJobDoneAlert('Spotify download complete', `${data.playlist_title || 'Spotify list'}: ${done}/${count} tracks`);
-    await refreshData();
-  } catch (err) {
-    const msg = err.message || 'Spotify mirror failed';
-    setStatus('spotify', { phase: 'error', phaseLabel: 'Error', message: msg, progress: 0, indeterminate: false, countLabel: '-' });
-    showToast(msg, 'error');
-    triggerJobDoneAlert('Spotify download failed', msg, true);
-  }
-
-  setButtonLoading('#unified-submit', false, 'Download Spotify list');
-  stopPolling();
-  $('#unified-status').textContent = '';
+  await enqueueDownload(
+    '/api/v1/jobs/enqueue/spotify',
+    {
+      url,
+      kind: $('#unified-kind').value,
+      resolution: $('#unified-resolution').value,
+      bitrate: $('#unified-bitrate').value || '192',
+      audio_format: $('#unified-format')?.value || 'mp3',
+      job_id: createJobId(),
+    },
+    'Download Spotify list',
+    'spotify'
+  );
 }
 
 async function loadStats() {
@@ -1399,10 +1556,28 @@ function toggleInputs(kindSelectId, resRowId, brRowId) {
   const isAudio = kindEl.value === 'audio';
   const resRow = $(resRowId);
   const brRow = $(brRowId);
+  const fmtRow = $('#unified-fmt-row');
   if (!resRow || !brRow) return;
 
   resRow.hidden = isAudio;
   brRow.hidden = !isAudio;
+  if (fmtRow) fmtRow.hidden = !isAudio;
+}
+
+function getSelectedLibraryFolderPath() {
+  const cat = libraryState.selectedCategory;
+  const sub = libraryState.selectedSubfolder;
+  if (!cat || !['playlists', 'spotify_playlists'].includes(cat)) return null;
+  if (!sub || sub === 'all') return null;
+  return `${cat}/${sub}`;
+}
+
+function updateLibraryFolderActions() {
+  const folderPath = getSelectedLibraryFolderPath();
+  const m3uBtn = $('#library-export-m3u');
+  const delBtn = $('#library-delete-folder');
+  if (m3uBtn) m3uBtn.hidden = !folderPath;
+  if (delBtn) delBtn.hidden = !folderPath;
 }
 
 function setButtonLoading(selector, isLoading, label) {
@@ -1741,12 +1916,34 @@ function bindEvents() {
     libraryState.selectedSubfolder = 'all';
     libraryState.visibleCount = LIBRARY_PAGE_SIZE;
     renderLibrarySelector();
+    updateLibraryFolderActions();
     renderLibraryRows();
   });
   $('#library-subfolder-select')?.addEventListener('change', (e) => {
     libraryState.selectedSubfolder = e.target.value;
     libraryState.visibleCount = LIBRARY_PAGE_SIZE;
+    updateLibraryFolderActions();
     renderLibraryRows();
+  });
+  $('#library-export-m3u')?.addEventListener('click', () => {
+    const folderPath = getSelectedLibraryFolderPath();
+    if (!folderPath) return;
+    window.open(`/api/v1/files/m3u/${encodeURI(folderPath)}`, '_blank');
+  });
+  $('#library-delete-folder')?.addEventListener('click', async () => {
+    const folderPath = getSelectedLibraryFolderPath();
+    if (!folderPath) return;
+    if (!confirm(`Delete the entire folder "${folderPath}" and all files inside it?`)) return;
+    try {
+      const res = await fetch(`/api/v1/files/folder/${encodeURI(folderPath)}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(await readApiError(res, 'Could not delete folder'));
+      libraryState.selectedSubfolder = 'all';
+      updateLibraryFolderActions();
+      showToast('Playlist folder deleted', 'success');
+      await refreshData();
+    } catch (err) {
+      showToast(err.message || 'Could not delete folder', 'error');
+    }
   });
   $('#library-sort-select')?.addEventListener('change', (e) => {
     libraryState.selectedSort = e.target.value;
@@ -1980,6 +2177,17 @@ function closeLogsModal() {
     renderHistoryRows();
   });
 
+  $('#btn-save-backend-settings')?.addEventListener('click', saveBackendSettings);
+  $('#btn-browse-download-dir')?.addEventListener('click', async () => {
+    if (window.pywebview && window.pywebview.api && window.pywebview.api.pick_folder) {
+      const picked = await window.pywebview.api.pick_folder();
+      if (picked && $('#setting-download-dir')) {
+        $('#setting-download-dir').value = picked;
+      }
+    }
+  });
+  $('#cancel-active-job')?.addEventListener('click', () => cancelJobById(activeJobId));
+  $('#retry-failed-job')?.addEventListener('click', () => retryFailedJobById(retryableJobId));
   $('#unified-kind')?.addEventListener('change', () => toggleInputs('#unified-kind', '#unified-res-row', '#unified-br-row'));
 }
 
@@ -1993,6 +2201,7 @@ async function init() {
   initSettingsPopover();
   toggleInputs('#unified-kind', '#unified-res-row', '#unified-br-row');
   renderStatus();
+  connectJobStream();
 
   await refreshData();
 }

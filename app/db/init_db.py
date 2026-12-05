@@ -6,12 +6,12 @@ def ensure_tables() -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS downloaded_songs (
-                id SERIAL PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 type TEXT NOT NULL,
                 title TEXT NOT NULL,
-                time_length DOUBLE PRECISION,
-                size_mb DOUBLE PRECISION,
-                downloaded_date TIMESTAMPTZ,
+                time_length REAL,
+                size_mb REAL,
+                downloaded_date TEXT,
                 url TEXT
             );
             """
@@ -22,7 +22,7 @@ def ensure_tables() -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS spotify_downloads (
-                id SERIAL PRIMARY KEY,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
                 playlist_title TEXT,
                 source_type TEXT,
                 track_title TEXT,
@@ -31,10 +31,11 @@ def ensure_tables() -> None:
                 filepath TEXT,
                 status TEXT,
                 error TEXT,
-                downloaded_date TIMESTAMPTZ
+                downloaded_date TEXT
             );
             """
         )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_sd_date ON spotify_downloads (downloaded_date);")
 
         cur.execute(
             """
@@ -47,8 +48,22 @@ def ensure_tables() -> None:
                 completed INTEGER,
                 playlist_title TEXT,
                 error TEXT,
-                started_at TIMESTAMPTZ,
-                updated_at TIMESTAMPTZ
+                started_at TEXT,
+                updated_at TEXT
             );
             """
         )
+
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS download_archive (
+                archive_key TEXT PRIMARY KEY,
+                source TEXT,
+                playlist_key TEXT,
+                title TEXT,
+                filepath TEXT,
+                downloaded_date TEXT
+            );
+            """
+        )
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_da_playlist ON download_archive (playlist_key);")

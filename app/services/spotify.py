@@ -3,16 +3,31 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.parse
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Literal, Optional, Tuple
 
 import requests
 
 from app.core.config import get_settings
+from app.core.paths import get_ffmpeg_location, get_spotify_token_path, sanitize_filename
 from app.services import db_manager
-from app.services.downloads import _start_progress, _set_progress, _finish_progress, _write_id3_tags
+from app.services.downloads import (
+    _finish_progress,
+    _set_progress,
+    _start_progress,
+    _write_id3_tags,
+    normalize_audio_format,
+    validate_media_file,
+)
+from app.services.job_runner import JobCancelledError, job_runner
+from app.services.spotify_matching import (
+    SpotifyMirrorKind,
+    score_youtube_candidate,
+    select_best_candidate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +46,11 @@ _USER_TOKEN: Dict[str, Optional[str | float]] = {
 }
 
 _OAUTH_SCOPES = "playlist-read-private playlist-read-collaborative"
-_TOKEN_FILE = os.path.join(os.path.dirname(__file__), ".spotify_user_token.json")
+_LEGACY_TOKEN_FILE = os.path.join(os.path.dirname(__file__), ".spotify_user_token.json")
+_TOKEN_FILE = str(get_spotify_token_path())
 
 # sp_dc web player token cache (bypasses editorial playlist restrictions)
 _SP_DC_TOKEN: Dict[str, Optional[str | float]] = {"access_token": None, "expires_at": 0.0}
-SpotifyMirrorKind = Literal["audio", "video"]
 
 
 def _get_sp_dc_token() -> Optional[str]:
@@ -90,16 +105,24 @@ def _save_user_token() -> None:
 
 
 def _load_user_token() -> None:
-    if not os.path.exists(_TOKEN_FILE):
+    token_source = _TOKEN_FILE
+    migrated = False
+    if not os.path.exists(token_source) and os.path.exists(_LEGACY_TOKEN_FILE):
+        token_source = _LEGACY_TOKEN_FILE
+        migrated = True
+    if not os.path.exists(token_source):
         return
     try:
-        with open(_TOKEN_FILE) as f:
+        with open(token_source, encoding="utf-8") as f:
             data = json.load(f)
         _USER_TOKEN["access_token"] = data.get("access_token")
         _USER_TOKEN["refresh_token"] = data.get("refresh_token")
         _USER_TOKEN["expires_at"] = float(data.get("expires_at") or 0)
         if _USER_TOKEN["refresh_token"]:
             logger.info("Loaded persisted Spotify user token from disk")
+        if migrated:
+            _save_user_token()
+            logger.info("Migrated legacy Spotify user token to %s", _TOKEN_FILE)
     except (OSError, json.JSONDecodeError, ValueError) as e:
         logger.warning(f"Could not load Spotify user token: {e}")
 
@@ -375,9 +398,7 @@ def extract_resource(url: str) -> Tuple[str, str]:
 
 
 def _sanitize(name: str) -> str:
-    clean = "".join(c for c in name if c.isalnum() or c in (" ", "-", "_"))
-    clean = clean.strip().replace(" ", "_")
-    return clean or "playlist"
+    return sanitize_filename(name, fallback="playlist")
 
 
 def _is_restricted_playlist_response(status_code: int, response_text: str) -> bool:
@@ -700,23 +721,29 @@ _MIN_MP3_SIZE_BYTES = 50 * 1024  # 50 KB — anything smaller is not real audio
 _VIDEO_EXTENSIONS = (".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v")
 
 
-def _yt_audio_opts(download_dir: str, bitrate: str | None) -> Dict:
+def _yt_audio_opts(download_dir: str, bitrate: str | None, audio_format: str | None = "mp3") -> Dict:
     import yt_dlp
-    return {
+    codec = normalize_audio_format(audio_format)
+    pp: Dict = {
+        "key": "FFmpegExtractAudio",
+        "preferredcodec": codec,
+    }
+    if codec != "flac":
+        pp["preferredquality"] = bitrate or "192"
+    opts: Dict = {
         "outtmpl": os.path.join(download_dir, "%(title)s.%(ext)s"),
         "quiet": True,
         "noplaylist": True,
+        "windowsfilenames": True,
         "format": "bestaudio[ext!=mhtml]/bestaudio/best",
-        "max_filesize": 10 * 1024 * 1024, # 10MB max
+        "max_filesize": 25 * 1024 * 1024,
         "match_filter": yt_dlp.utils.match_filter_func("duration < 1200"),
-        "postprocessors": [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": bitrate or "192",
-            }
-        ],
+        "postprocessors": [pp],
     }
+    ffmpeg_loc = get_ffmpeg_location()
+    if ffmpeg_loc:
+        opts["ffmpeg_location"] = ffmpeg_loc
+    return opts
 
 
 def _yt_video_format(resolution: str | None) -> str:
@@ -735,22 +762,27 @@ def _yt_video_format(resolution: str | None) -> str:
 
 def _yt_video_opts(download_dir: str, resolution: str | None) -> Dict:
     import yt_dlp
-    return {
+    opts: Dict = {
         "outtmpl": os.path.join(download_dir, "%(title)s.%(ext)s"),
         "quiet": True,
         "noplaylist": True,
+        "windowsfilenames": True,
         "format": _yt_video_format(resolution),
         "max_filesize": 10 * 1024 * 1024, # 10MB max
         "match_filter": yt_dlp.utils.match_filter_func("duration < 1200"),
     }
+    ffmpeg_loc = get_ffmpeg_location()
+    if ffmpeg_loc:
+        opts["ffmpeg_location"] = ffmpeg_loc
+    return opts
 
 
-def _resolve_downloaded_filepath(base_filepath: str, kind: SpotifyMirrorKind) -> str:
+def _resolve_downloaded_filepath(base_filepath: str, kind: SpotifyMirrorKind, audio_format: str = "mp3") -> str:
     if os.path.exists(base_filepath):
         return base_filepath
 
     base, _ = os.path.splitext(base_filepath)
-    candidate_exts = (".mp3",) if kind == "audio" else _VIDEO_EXTENSIONS
+    candidate_exts = (f".{audio_format}", ".mp3", ".m4a", ".opus", ".flac") if kind == "audio" else _VIDEO_EXTENSIONS
     for ext in candidate_exts:
         candidate = base + ext
         if os.path.exists(candidate):
@@ -775,75 +807,124 @@ def _validate_mp3(filepath: str) -> None:
         raise SpotifyAPIError(f"Downloaded file is not a valid MP3 (header: {header!r})")
 
 
-def mirror_to_youtube(
-    url: str,
+def _mirror_tracks(
+    tracks: List[Dict],
+    playlist_title: str,
+    source_type: str,
+    playlist_dir: str,
     kind: SpotifyMirrorKind = "audio",
     resolution: str | None = None,
     bitrate: str | None = "192",
     job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    audio_format: str | None = "mp3",
+    force_redownload: bool = False,
 ) -> Dict:
-    settings = get_settings()
-
-    if job_id:
-        _start_progress(job_id, job_type="spotify", message="Fetching Spotify playlist info", total=None)
-
-    playlist = get_playlist_details(url)
-    playlist_title = playlist.get("playlist_title", "spotify_playlist")
-    source_type = playlist.get("source_type", "playlist")
-    tracks = playlist.get("tracks", [])
+    codec = normalize_audio_format(audio_format)
     total_tracks = len(tracks)
-
-    base_dir = os.path.join(settings.download_dir, "spotify_playlists")
-    _ensure_dir(base_dir)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    folder_name = f"{_sanitize(playlist_title)}_{timestamp}"
-    playlist_dir = os.path.join(base_dir, folder_name)
     _ensure_dir(playlist_dir)
 
     if job_id:
         _set_progress(
             job_id,
-            phase="queued",
+            phase="downloading",
             message=f"{playlist_title}: Total {total_tracks} tracks",
             total=total_tracks or None,
             completed=0,
             playlist_title=playlist_title,
-            updated_at=datetime.utcnow(),
+            updated_at=datetime.now(timezone.utc),
         )
 
     items = []
+    failed_tracks: List[Dict] = []
     downloaded = 0
+    skipped_existing = 0
     manifest_lines = []
     for idx, track in enumerate(tracks, start=1):
         manifest_lines.append(f"{idx:03d}. {track.get('title','Unknown')} — {track.get('artist','Unknown')}")
     manifest_path = os.path.join(playlist_dir, "tracks_manifest.txt")
     with open(manifest_path, "w", encoding="utf-8") as f:
         f.write("\n".join(manifest_lines))
+
     for idx, track in enumerate(tracks, start=1):
+        if (cancel_event and cancel_event.is_set()) or (job_id and job_runner.is_cancelled(job_id)):
+            if job_id:
+                job_runner.finish_progress(
+                    job_id,
+                    message=f"{playlist_title}: Cancelled ({downloaded}/{total_tracks})",
+                    cancelled=True,
+                )
+            raise JobCancelledError("Cancelled by user")
+
         title = track.get("title", "Unknown")
         artist = track.get("artist", "Unknown")
         query = f"{title} {artist}".strip()
-        opts = _yt_audio_opts(playlist_dir, bitrate) if kind == "audio" else _yt_video_opts(playlist_dir, resolution)
-        # Prefix filenames with index to preserve order
+        archive_key = f"sp:{kind}:{codec if kind == 'audio' else (resolution or 'highest')}:{_sanitize(playlist_title)}:{query.lower()}"
+
+        if not force_redownload:
+            existing_fp = db_manager.is_archived(archive_key)
+            if existing_fp:
+                skipped_existing += 1
+                downloaded += 1
+                items.append(
+                    {
+                        "title": title,
+                        "artist": artist,
+                        "query": query,
+                        "filepath": existing_fp,
+                        "status": "downloaded",
+                        "error": None,
+                    }
+                )
+                if job_id:
+                    _set_progress(
+                        job_id,
+                        phase="downloading",
+                        message=f"{playlist_title}: Skipped existing {idx}/{total_tracks}",
+                        total=total_tracks or None,
+                        completed=idx,
+                        playlist_title=playlist_title,
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                continue
+
+        opts = _yt_audio_opts(playlist_dir, bitrate, codec) if kind == "audio" else _yt_video_opts(playlist_dir, resolution)
         opts["outtmpl"] = os.path.join(playlist_dir, f"{idx:03d}_%(title)s.%(ext)s")
-        opts["default_search"] = "auto"  # allows direct URL or search
+        opts["default_search"] = "auto"
+        progress_hooks, pp_hooks = job_runner.make_ytdlp_hooks(
+            job_id,
+            cancel_event=cancel_event,
+            item_index=idx,
+            total_items=total_tracks,
+            label=playlist_title,
+        )
+        opts["progress_hooks"] = progress_hooks
+        opts["postprocessor_hooks"] = pp_hooks
 
         def _try_download(search_query: str):
-            """Attempt a single yt-dlp search+download. Returns (entry, filepath, size_mb)."""
+            """Search top 5 YouTube candidates, pick best scored match, and download."""
             import yt_dlp as _yt_dlp
 
+            search_opts = {"quiet": True, "extract_flat": True, "noplaylist": True}
+            target_url = f"ytsearch1:{search_query}"
+            try:
+                with _yt_dlp.YoutubeDL(search_opts) as ydl_search:
+                    s_info = ydl_search.extract_info(f"ytsearch5:{search_query}", download=False)
+                best = select_best_candidate(s_info.get("entries") or [], title, artist, kind)
+                if best:
+                    target_url = best.get("webpage_url") or best.get("url") or f"https://www.youtube.com/watch?v={best['id']}"
+            except Exception:
+                pass
+
             with _yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(f"ytsearch1:{search_query}", download=True)
-                entry = None
-                if info.get("entries"):
-                    entry = info["entries"][0]
+                info = ydl.extract_info(target_url, download=True)
+                entry = info["entries"][0] if info.get("entries") else info
                 if not entry:
                     raise SpotifyAPIError(f"No search result for {search_query}")
-                fp = _resolve_downloaded_filepath(ydl.prepare_filename(entry), kind)
-                if kind == "audio":
+                fp = _resolve_downloaded_filepath(ydl.prepare_filename(entry), kind, codec)
+                validate_media_file(fp)
+                if kind == "audio" and codec == "mp3":
                     _validate_mp3(fp)
-                elif not os.path.exists(fp):
-                    raise SpotifyAPIError(f"Expected video not found: {fp}")
                 sz = os.path.getsize(fp) / (1024 * 1024)
                 return entry, fp, sz
 
@@ -858,16 +939,20 @@ def mirror_to_youtube(
                 else (f"{title} {artist} official video", f"{title} {artist} music video", query)
             )
             for attempt_query in attempt_queries:
+                if (cancel_event and cancel_event.is_set()) or (job_id and job_runner.is_cancelled(job_id)):
+                    raise JobCancelledError("Cancelled by user")
                 try:
                     entry, filepath, size_mb = _try_download(attempt_query)
                     break
+                except JobCancelledError:
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     logger.warning(f"Download attempt failed for '{attempt_query}': {exc}")
             if entry is None:
                 raise last_exc or SpotifyAPIError(f"All download attempts failed for {query}")
 
-            downloaded_at = datetime.utcnow()
+            downloaded_at = datetime.now(timezone.utc)
             db_manager.store_spotify_mirror_entry(
                 playlist_title=playlist_title,
                 source_type=source_type,
@@ -877,6 +962,14 @@ def mirror_to_youtube(
                 filepath=filepath,
                 status="downloaded",
                 error=None,
+                downloaded_at=downloaded_at,
+            )
+            db_manager.record_archive(
+                archive_key=archive_key,
+                source="spotify",
+                playlist_key=_sanitize(playlist_title),
+                title=entry.get("title", title),
+                filepath=filepath,
                 downloaded_at=downloaded_at,
             )
             if kind == "audio":
@@ -909,8 +1002,16 @@ def mirror_to_youtube(
                     total=total_tracks or None,
                     completed=idx,
                     playlist_title=playlist_title,
-                    updated_at=datetime.utcnow(),
+                    updated_at=datetime.now(timezone.utc),
                 )
+        except JobCancelledError:
+            if job_id:
+                job_runner.finish_progress(
+                    job_id,
+                    message=f"{playlist_title}: Cancelled ({downloaded}/{total_tracks})",
+                    cancelled=True,
+                )
+            raise
         except Exception as exc:  # noqa: BLE001
             db_manager.store_spotify_mirror_entry(
                 playlist_title=playlist_title,
@@ -921,7 +1022,7 @@ def mirror_to_youtube(
                 filepath=None,
                 status="failed",
                 error=str(exc),
-                downloaded_at=datetime.utcnow(),
+                downloaded_at=datetime.now(timezone.utc),
             )
             items.append(
                 {
@@ -933,6 +1034,7 @@ def mirror_to_youtube(
                     "error": str(exc),
                 }
             )
+            failed_tracks.append(track)
             if job_id:
                 _set_progress(
                     job_id,
@@ -941,16 +1043,12 @@ def mirror_to_youtube(
                     total=total_tracks or None,
                     completed=idx,
                     playlist_title=playlist_title,
-                    updated_at=datetime.utcnow(),
+                    updated_at=datetime.now(timezone.utc),
                     error=str(exc),
                 )
 
     downloaded = sum(1 for item in items if item.get("status") == "downloaded")
-
-    if job_id:
-        _finish_progress(job_id, message=f"{playlist_title}: Downloaded {downloaded}/{total_tracks} tracks")
-
-    return {
+    result = {
         "playlist_title": playlist_title,
         "source_type": source_type,
         "track_count": total_tracks,
@@ -959,3 +1057,77 @@ def mirror_to_youtube(
         "manifest_path": manifest_path,
         "job_id": job_id or "",
     }
+    if job_id and failed_tracks:
+        job_runner.store_retry_spec(
+            job_id,
+            {
+                "type": "spotify",
+                "kind": kind,
+                "resolution": resolution,
+                "bitrate": bitrate,
+                "audio_format": codec,
+                "playlist_title": playlist_title,
+                "source_type": source_type,
+                "playlist_dir": playlist_dir,
+                "tracks": failed_tracks,
+            },
+        )
+    if job_id:
+        msg = f"{playlist_title}: {downloaded}/{total_tracks} tracks"
+        if skipped_existing:
+            msg += f" ({skipped_existing} already saved)"
+        job_runner.finish_progress(
+            job_id,
+            message=msg,
+            result=result,
+            failed_count=len(failed_tracks),
+            can_retry=bool(failed_tracks),
+        )
+    return result
+
+
+def mirror_to_youtube(
+    url: str,
+    kind: SpotifyMirrorKind = "audio",
+    resolution: str | None = None,
+    bitrate: str | None = "192",
+    job_id: str | None = None,
+    cancel_event: threading.Event | None = None,
+    audio_format: str | None = "mp3",
+    force_redownload: bool = False,
+) -> Dict:
+    settings = get_settings()
+
+    if job_id:
+        _start_progress(job_id, job_type="spotify", message="Fetching Spotify playlist info", total=None)
+
+    if cancel_event and cancel_event.is_set():
+        raise JobCancelledError("Cancelled by user")
+
+    playlist = get_playlist_details(url)
+    playlist_title = playlist.get("playlist_title", "spotify_playlist")
+    source_type = playlist.get("source_type", "playlist")
+    tracks = playlist.get("tracks", [])
+
+    base_dir = os.path.join(settings.download_dir, "spotify_playlists")
+    _ensure_dir(base_dir)
+    if force_redownload:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        folder_name = f"{_sanitize(playlist_title)}_{timestamp}"
+    else:
+        folder_name = _sanitize(playlist_title)
+    playlist_dir = os.path.join(base_dir, folder_name)
+
+    return _mirror_tracks(
+        tracks=tracks,
+        playlist_title=playlist_title,
+        source_type=source_type,
+        playlist_dir=playlist_dir,
+        kind=kind,
+        resolution=resolution,
+        bitrate=bitrate,
+        job_id=job_id,
+        cancel_event=cancel_event,
+        audio_format=audio_format,
+        force_redownload=force_redownload,
+    )
